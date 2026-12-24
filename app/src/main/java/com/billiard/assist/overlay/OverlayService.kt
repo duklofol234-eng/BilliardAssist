@@ -1,33 +1,31 @@
 package com.billiard.assist.overlay
 
 import android.content.Intent
+import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Typeface
 import android.os.Build
 import android.view.Gravity
 import android.view.WindowManager
+import android.widget.Button
 import androidx.lifecycle.LifecycleService
-import androidx.lifecycle.lifecycleScope
-import com.billiard.assist.data.AnalysisState
 import com.billiard.assist.data.SettingsStore
-import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.launch
 
-/**
- * Сервис прозрачного окна поверх игры.
- * Соблюдает лимит alpha <= 0.8f и пропускает все нажатия сквозь себя.
- */
 class OverlayService : LifecycleService() {
 
     private lateinit var windowManager: WindowManager
     private lateinit var settings: SettingsStore
+
     private var overlayView: OverlayView? = null
+    private var overlayParams: WindowManager.LayoutParams? = null
+    private var toggleButton: Button? = null
 
     override fun onCreate() {
         super.onCreate()
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         settings = SettingsStore(this)
         setupOverlayView()
-        observeAnalysis()
+        setupToggleButton()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -35,18 +33,19 @@ class OverlayService : LifecycleService() {
         return START_STICKY
     }
 
-    private fun setupOverlayView() {
-        if (overlayView != null) return
-
-        val view = OverlayView(this, settings)
-
-        val windowType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+    private fun windowType(): Int {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         } else {
             @Suppress("DEPRECATION")
             WindowManager.LayoutParams.TYPE_PHONE
         }
+    }
 
+    private fun setupOverlayView() {
+        if (overlayView != null) return
+
+        val view = OverlayView(this, settings)
         val flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
             WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
@@ -55,36 +54,93 @@ class OverlayService : LifecycleService() {
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
-            windowType,
+            windowType(),
             flags,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            // Важно: alpha <= 0.8f для корректной работы поверх других приложений
             alpha = 0.8f
         }
 
         windowManager.addView(view, params)
         overlayView = view
+        overlayParams = params
     }
 
-    private fun observeAnalysis() {
-        lifecycleScope.launch {
-            AnalysisState.state.collectLatest { analysis ->
-                overlayView?.updateAnalysis(analysis)
+    private fun setupToggleButton() {
+        if (toggleButton != null) return
+
+        val button = Button(this).apply {
+            text = "НАСТРОИТЬ"
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
+            setBackgroundColor(Color.parseColor("#39FF14"))
+            setTextColor(Color.BLACK)
+            setPadding(24, 16, 24, 16)
+            setOnClickListener {
+                toggleEditMode()
             }
         }
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            windowType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.END
+            x = 24
+            y = 120
+            alpha = 0.8f
+        }
+
+        windowManager.addView(button, params)
+        toggleButton = button
+    }
+
+    private fun toggleEditMode() {
+        val view = overlayView ?: return
+        val params = overlayParams ?: return
+        val button = toggleButton ?: return
+
+        val enableEdit = !view.isEditMode()
+        view.setEditMode(enableEdit)
+
+        if (enableEdit) {
+            params.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+            button.text = "ГОТОВО"
+            button.setBackgroundColor(Color.parseColor("#FFFF00"))
+        } else {
+            params.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+            button.text = "НАСТРОИТЬ"
+            button.setBackgroundColor(Color.parseColor("#39FF14"))
+        }
+
+        windowManager.updateViewLayout(view, params)
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        overlayView?.let { view ->
+        toggleButton?.let {
             try {
-                windowManager.removeView(view)
+                windowManager.removeView(it)
             } catch (_: IllegalArgumentException) {
-                // View уже было удалено
             }
         }
+        overlayView?.let {
+            try {
+                windowManager.removeView(it)
+            } catch (_: IllegalArgumentException) {
+            }
+        }
+        toggleButton = null
         overlayView = null
+        overlayParams = null
     }
 }
