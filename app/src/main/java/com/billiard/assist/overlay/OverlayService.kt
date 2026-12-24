@@ -45,7 +45,9 @@ class OverlayService : LifecycleService() {
     private fun setupOverlayView() {
         if (overlayView != null) return
 
-        val view = OverlayView(this, settings)
+        val view = OverlayView(this, settings) { isEditing, label ->
+            applyTouchMode(isEditing, label)
+        }
         val flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
             WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
@@ -71,14 +73,15 @@ class OverlayService : LifecycleService() {
         if (toggleButton != null) return
 
         val button = Button(this).apply {
-            text = "НАСТРОИТЬ"
+            text = "ЗАДАТЬ УДАР"
             textSize = 14f
             typeface = Typeface.DEFAULT_BOLD
             setBackgroundColor(Color.parseColor("#39FF14"))
             setTextColor(Color.BLACK)
             setPadding(24, 16, 24, 16)
             setOnClickListener {
-                toggleEditMode()
+                val view = overlayView ?: return@setOnClickListener
+                view.setEditMode(!view.isEditMode())
             }
         }
 
@@ -99,26 +102,22 @@ class OverlayService : LifecycleService() {
         toggleButton = button
     }
 
-    private fun toggleEditMode() {
+    private fun applyTouchMode(enableEdit: Boolean, label: String) {
         val view = overlayView ?: return
         val params = overlayParams ?: return
         val button = toggleButton ?: return
 
-        val enableEdit = !view.isEditMode()
-        view.setEditMode(enableEdit)
-
+        button.text = label
         if (enableEdit) {
             params.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
-            button.text = "ГОТОВО"
             button.setBackgroundColor(Color.parseColor("#FFFF00"))
         } else {
             params.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
-            button.text = "НАСТРОИТЬ"
             button.setBackgroundColor(Color.parseColor("#39FF14"))
         }
 
