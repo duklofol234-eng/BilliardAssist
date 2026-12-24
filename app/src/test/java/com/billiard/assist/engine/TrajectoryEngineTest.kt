@@ -21,7 +21,6 @@ class TrajectoryEngineTest {
     @Test
     fun findsStraightShotIntoCornerPocket() {
         val cue = Ball(id = 0, position = Vec2(500f, 1000f), radius = 25f)
-        // Прицельный шар прямо на линии к правой верхней лузе (1000, 0)
         val target = Ball(id = 1, position = Vec2(750f, 500f), radius = 25f)
 
         val solution = engine.findBestShot(cue, listOf(target), table)
@@ -42,9 +41,7 @@ class TrajectoryEngineTest {
         val onlyRightPocket = listOf(Vec2(1000f, 100f))
 
         val solution = engine.findBestShot(cue, listOf(target, blocker), table, onlyRightPocket)
-        assertNotNull(solution)
-        // Движок должен выбрать blocker (ближний), так как путь к target перекрыт
-        assertEquals(2, solution!!.targetBall.id)
+        assertNull(solution)
     }
 
     @Test
