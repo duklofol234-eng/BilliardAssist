@@ -7,11 +7,11 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
-import android.media.Image
 import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
@@ -31,10 +31,18 @@ import com.billiard.assist.engine.TrajectoryEngine
 import com.billiard.assist.engine.Vec2
 import com.billiard.assist.overlay.OverlayService
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 
 class ScreenCaptureService : Service() {
+
+    companion object {
+        const val EXTRA_RESULT_CODE = "result_code"
+        const val EXTRA_RESULT_DATA = "result_data"
+        private const val CHANNEL_ID = "billiard_assist_capture"
+        private const val NOTIFICATION_ID = 1001
+    }
 
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
@@ -45,52 +53,16 @@ class ScreenCaptureService : Service() {
     private lateinit var settings: SettingsStore
     private val trajectoryEngine = TrajectoryEngine()
 
-    private var screenWidth = 0
-    private var screenHeight = 0
-    private var screenDensity = 0
+    private var screenWidth = 1080
+    private var screenHeight = 2400
+    private var screenDensity = 320
 
-    private var frameCount = 0
-    private var lastFpsTime = 0L
-    private var currentFps = 0
-    private var lastAnalyzeTime = 0L
+    private var lastFrameTimeMs = 0L
+    private var isProcessing = false
 
     override fun onCreate() {
         super.onCreate()
         settings = SettingsStore(this)
-        readDisplayMetrics()
-        createNotificationChannel()
-    }
-
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val action = intent?.action
-        if (action == ACTION_STOP) {
-            stopSelf()
-            return START_NOT_STICKY
-        }
-
-        startForeground(NOTIFICATION_ID, buildNotification())
-
-        val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
-            ?: Activity.RESULT_CANCELED
-        @Suppress("DEPRECATION")
-        val resultData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            intent?.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
-        } else {
-            intent?.getParcelableExtra(EXTRA_RESULT_DATA)
-        }
-
-        if (resultCode == Activity.RESULT_OK && resultData != null) {
-            startOverlayService()
-            startProjection(resultCode, resultData)
-        } else {
-            AnalysisState.update(FrameAnalysis(statusText = "Нет разрешения на захват"))
-            stopSelf()
-        }
-
-        return START_NOT_STICKY
-    }
-
-    private fun readDisplayMetrics() {
         val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val metrics = DisplayMetrics()
         @Suppress("DEPRECATION")
@@ -98,353 +70,295 @@ class ScreenCaptureService : Service() {
         screenWidth = metrics.widthPixels
         screenHeight = metrics.heightPixels
         screenDensity = metrics.densityDpi
+
+        createNotificationChannel()
+        startForeground(NOTIFICATION_ID, buildNotification())
     }
 
-    private fun startOverlayService() {
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
+            ?: Activity.RESULT_CANCELED
+        val resultData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent?.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent?.getParcelableExtra(EXTRA_RESULT_DATA)
+        }
+
+        if (resultCode != Activity.RESULT_OK || resultData == null) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
         startService(Intent(this, OverlayService::class.java))
+        startProjection(resultCode, resultData)
+
+        return START_STICKY
     }
 
     private fun startProjection(resultCode: Int, resultData: Intent) {
-        stopProjection()
-
         val projectionManager =
             getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        val projection = projectionManager.getMediaProjection(resultCode, resultData) ?: return
-        mediaProjection = projection
+        mediaProjection = projectionManager.getMediaProjection(resultCode, resultData)
 
-        val thread = HandlerThread("ScreenCaptureThread").apply { start() }
-        val handler = Handler(thread.looper)
-        captureThread = thread
-        captureHandler = handler
+        captureThread = HandlerThread("ScreenCaptureThread").apply { start() }
+        captureHandler = Handler(captureThread!!.looper)
 
-        projection.registerCallback(object : MediaProjection.Callback() {
-            override fun onStop() {
-                stopSelf()
+        // Уменьшенное разрешение для высокой скорости (FPS) без нагрева телефона
+        val scale = 2
+        val capW = (screenWidth / scale).coerceAtLeast(1)
+        val capH = (screenHeight / scale).coerceAtLeast(1)
+
+        imageReader = ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, 2)
+        imageReader?.setOnImageAvailableListener({ reader ->
+            if (isProcessing) {
+                reader.acquireLatestImage()?.close()
+                return@setOnImageAvailableListener
             }
-        }, handler)
 
-        val reader = ImageReader.newInstance(
-            screenWidth,
-            screenHeight,
-            PixelFormat.RGBA_8888,
-            2
-        )
-        imageReader = reader
+            val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
+            val now = System.currentTimeMillis()
+            // Ограничиваем ~10-12 кадров в секунду
+            if (now - lastFrameTimeMs < 85L) {
+                image.close()
+                return@setOnImageAvailableListener
+            }
+            val dt = (now - lastFrameTimeMs).coerceAtLeast(1L)
+            lastFrameTimeMs = now
 
-        lastFpsTime = System.currentTimeMillis()
-        frameCount = 0
-
-        reader.setOnImageAvailableListener({ ir ->
-            val image = ir.acquireLatestImage() ?: return@setOnImageAvailableListener
+            isProcessing = true
             try {
-                val now = System.currentTimeMillis()
-                // Анализируем ~12 раз в секунду — плавно и без перегрева
-                if (now - lastAnalyzeTime >= 80L) {
-                    lastAnalyzeTime = now
-                    processFrame(image)
-                }
+                val plane = image.planes[0]
+                val buffer = plane.buffer
+                val pixelStride = plane.pixelStride
+                val rowStride = plane.rowStride
+                val rowPadding = rowStride - pixelStride * capW
+
+                val bitmap = Bitmap.createBitmap(
+                    capW + rowPadding / pixelStride,
+                    capH,
+                    Bitmap.Config.ARGB_8888
+                )
+                bitmap.copyPixelsFromBuffer(buffer)
+
+                val fps = (1000f / dt).toInt().coerceIn(1, 60)
+                analyzeFrame(bitmap, capW, capH, scale.toFloat(), fps)
+                bitmap.recycle()
+            } catch (_: Exception) {
+                // Игнорируем единичные битые кадры
             } finally {
                 image.close()
+                isProcessing = false
             }
-        }, handler)
+        }, captureHandler)
 
-        virtualDisplay = projection.createVirtualDisplay(
-            "BilliardAssistCapture",
-            screenWidth,
-            screenHeight,
-            screenDensity,
+        virtualDisplay = mediaProjection?.createVirtualDisplay(
+            "BilliardCapture",
+            capW,
+            capH,
+            screenDensity / scale,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            reader.surface,
+            imageReader?.surface,
             null,
-            handler
+            captureHandler
         )
     }
 
-    private fun processFrame(image: Image) {
-        frameCount++
-        val now = System.currentTimeMillis()
-        if (now - lastFpsTime >= 1000L) {
-            currentFps = frameCount
-            frameCount = 0
-            lastFpsTime = now
+    private fun analyzeFrame(bitmap: Bitmap, w: Int, h: Int, scale: Float, fps: Int) {
+        val table = settings.loadTableBounds() ?: TableBounds(
+            left = screenWidth * 0.14f,
+            top = screenHeight * 0.18f,
+            right = screenWidth * 0.86f,
+            bottom = screenHeight * 0.82f,
+            ballRadius = (min(screenWidth, screenHeight) * 0.025f).coerceAtLeast(18f)
+        )
+
+        val left = (table.left / scale).toInt().coerceIn(0, w - 1)
+        val top = (table.top / scale).toInt().coerceIn(0, h - 1)
+        val right = (table.right / scale).toInt().coerceIn(left + 1, w)
+        val bottom = (table.bottom / scale).toInt().coerceIn(top + 1, h)
+
+        val step = 4
+        val pixelsW = (right - left) / step
+        val pixelsH = (bottom - top) / step
+        if (pixelsW <= 4 || pixelsH <= 4) return
+
+        // 1. Определяем доминантный цвет сукна (усреднённый HSV по сетке)
+        val hsv = FloatArray(3)
+        var sumH = 0f
+        var sumS = 0f
+        var sumV = 0f
+        var count = 0
+
+        for (y in top until bottom step step * 2) {
+            for (x in left until right step step * 2) {
+                val c = bitmap.getPixel(x, y)
+                Color.colorToHSV(c, hsv)
+                if (hsv[1] > 0.2f && hsv[2] > 0.15f) {
+                    sumH += hsv[0]
+                    sumS += hsv[1]
+                    sumV += hsv[2]
+                    count++
+                }
+            }
         }
 
-        val width = image.width
-        val height = image.height
-        val bounds = settings.loadTableBounds() ?: defaultTableBounds(width, height)
+        if (count == 0) return
+        val feltH = sumH / count
+        val feltS = sumS / count
+        val feltV = sumV / count
 
-        val detected = detectBallsInTable(image, bounds)
-        val cueBall = detected.first
-        val targetBalls = detected.second
+        // 2. Ищем связные пятна (шары), которые отличаются от цвета сукна
+        val visited = BooleanArray(pixelsW * pixelsH)
+        val detectedBalls = mutableListOf<DetectedBlob>()
+
+        for (gy in 0 until pixelsH) {
+            for (gx in 0 until pixelsW) {
+                val idx = gy * pixelsW + gx
+                if (visited[idx]) continue
+
+                val px = left + gx * step
+                val py = top + gy * step
+                val c = bitmap.getPixel(px, py)
+                Color.colorToHSV(c, hsv)
+
+                if (!isBallCandidate(hsv, feltH, feltS, feltV)) continue
+
+                // BFS-заливка пятна
+                val queueX = IntArray(256)
+                val queueY = IntArray(256)
+                var head = 0
+                var tail = 0
+                queueX[tail] = gx
+                queueY[tail] = gy
+                tail++
+                visited[idx] = true
+
+                var sumX = 0f
+                var sumY = 0f
+                var minX = gx
+                var maxX = gx
+                var minY = gy
+                var maxY = gy
+                var whiteScore = 0
+                var blobCount = 0
+
+                while (head < tail && tail < 250) {
+                    val cx = queueX[head]
+                    val cy = queueY[head]
+                    head++
+
+                    val cpx = left + cx * step
+                    val cpy = top + cy * step
+                    val cc = bitmap.getPixel(cpx, cpy)
+                    Color.colorToHSV(cc, hsv)
+
+                    sumX += cpx
+                    sumY += cpy
+                    if (cx < minX) minX = cx
+                    if (cx > maxX) maxX = cx
+                    if (cy < minY) minY = cy
+                    if (cy > maxY) maxY = cy
+                    blobCount++
+
+                    // Белый биток: низкая насыщенность + высокая яркость
+                    if (hsv[1] < 0.25f && hsv[2] > 0.72f) {
+                        whiteScore++
+                    }
+
+                    val nxArr = intArrayOf(cx - 1, cx + 1, cx, cx)
+                    val nyArr = intArrayOf(cy, cy, cy - 1, cy + 1)
+                    for (k in 0 until 4) {
+                        val nx = nxArr[k]
+                        val ny = nyArr[k]
+                        if (nx in 0 until pixelsW && ny in 0 until pixelsH) {
+                            val nIdx = ny * pixelsW + nx
+                            if (!visited[nIdx]) {
+                                val nc = bitmap.getPixel(left + nx * step, top + ny * step)
+                                Color.colorToHSV(nc, hsv)
+                                if (isBallCandidate(hsv, feltH, feltS, feltV) && tail < 255) {
+                                    visited[nIdx] = true
+                                    queueX[tail] = nx
+                                    queueY[tail] = ny
+                                    tail++
+                                }
+                            }
+                        }
+                    }
+                }
+
+                val bw = (maxX - minX + 1) * step
+                val bh = (maxY - minY + 1) * step
+                val maxDim = max(bw, bh).toFloat()
+                val minDim = max(1, min(bw, bh)).toFloat()
+                val ratio = maxDim / minDim
+                val expectedDiam = (table.ballRadius * 2f) / scale
+
+                // Фильтр по размеру и круглости (отсеивает кий, логотипы и шум)
+                if (blobCount >= 4 &&
+                    ratio <= 1.75f &&
+                    maxDim >= expectedDiam * 0.45f &&
+                    maxDim <= expectedDiam * 1.9f
+                ) {
+                    val centerX = (sumX / blobCount) * scale
+                    val centerY = (sumY / blobCount) * scale
+                    val whiteRatio = whiteScore.toFloat() / blobCount.toFloat()
+                    detectedBalls.add(DetectedBlob(Vec2(centerX, centerY), whiteRatio))
+                }
+            }
+        }
+
+        // 3. Отделяем биток (самый белый шар) от остальных
+        var cueBlob: DetectedBlob? = null
+        val targetBlobs = mutableListOf<DetectedBlob>()
+
+        val sortedByWhite = detectedBalls.sortedByDescending { it.whiteRatio }
+        if (sortedByWhite.isNotEmpty() && sortedByWhite[0].whiteRatio > 0.35f) {
+            cueBlob = sortedByWhite[0]
+            targetBlobs.addAll(sortedByWhite.drop(1))
+        } else {
+            targetBlobs.addAll(detectedBalls)
+        }
+
+        val cueBall = cueBlob?.let { Ball(0, it.pos, table.ballRadius) }
+        val targetBalls = targetBlobs.mapIndexed { i, b -> Ball(i + 1, b.pos, table.ballRadius) }
 
         val bestShot = if (cueBall != null && targetBalls.isNotEmpty()) {
-            trajectoryEngine.findBestShot(
-                cueBall = cueBall,
-                targetBalls = targetBalls,
-                table = bounds
-            )
+            trajectoryEngine.findBestShot(cueBall, targetBalls, table)
         } else {
             null
         }
 
         val status = when {
-            cueBall == null -> "Поиск битка..."
-            targetBalls.isEmpty() -> "Поиск целей..."
-            bestShot != null -> "Авто: удар найден"
-            else -> "Авто: нет прямого удара"
+            cueBall != null && targetBalls.isNotEmpty() -> "Шары: ${targetBalls.size + 1} (биток ОК)"
+            cueBall != null -> "Биток найден, жду цель"
+            targetBalls.isNotEmpty() -> "Найдено шаров: ${targetBalls.size} (нет битка)"
+            else -> "Ищу стол..."
         }
 
         AnalysisState.update(
             FrameAnalysis(
-                tableBounds = bounds,
+                tableBounds = table,
                 cueBall = cueBall,
                 targetBalls = targetBalls,
                 bestShot = bestShot,
-                fps = currentFps,
-                statusText = status
+                statusText = status,
+                fps = fps
             )
         )
     }
 
-    /**
-     * Быстрый поиск битка и цветных шаров внутри рамки стола на чистом Kotlin.
-     * Сам определяет цвет сукна (подходит для синего, зелёного, чёрного и красного столов).
-     */
-    private fun detectBallsInTable(image: Image, bounds: TableBounds): Pair<Ball?, List<Ball>> {
-        val plane = image.planes[0]
-        val buffer = plane.buffer
-        val pixelStride = plane.pixelStride
-        val rowStride = plane.rowStride
-
-        val imgW = image.width
-        val imgH = image.height
-
-        // Отступаем чуть внутрь от бортов, чтобы не ловить лузы и рамку
-        val pad = bounds.ballRadius * 0.6f
-        val left = (bounds.left + pad).toInt().coerceIn(0, imgW - 1)
-        val top = (bounds.top + pad).toInt().coerceIn(0, imgH - 1)
-        val right = (bounds.right - pad).toInt().coerceIn(left + 1, imgW - 1)
-        val bottom = (bounds.bottom - pad).toInt().coerceIn(top + 1, imgH - 1)
-
-        val step = 6 // Шаг сканирования в пикселях (ускоряет работу в 36 раз)
-        val cols = max(1, (right - left) / step)
-        val rows = max(1, (bottom - top) / step)
-
-        // 1. Определяем доминирующий цвет сукна (квантизованная гистограмма)
-        val colorHist = HashMap<Int, Int>(256)
-        var dominantKey = 0
-        var dominantCount = 0
-
-        for (ry in 0 until rows step 2) {
-            val y = top + ry * step
-            val rowOffset = y * rowStride
-            for (rx in 0 until cols step 2) {
-                val x = left + rx * step
-                val idx = rowOffset + x * pixelStride
-                if (idx + 2 >= buffer.limit()) continue
-                val r = buffer.get(idx).toInt() and 0xFF
-                val g = buffer.get(idx + 1).toInt() and 0xFF
-                val b = buffer.get(idx + 2).toInt() and 0xFF
-                val key = ((r shr 4) shl 8) or ((g shr 4) shl 4) or (b shr 4)
-                val c = (colorHist[key] ?: 0) + 1
-                colorHist[key] = c
-                if (c > dominantCount) {
-                    dominantCount = c
-                    dominantKey = key
-                }
-            }
-        }
-
-        val clothR = ((dominantKey shr 8) and 0xF) * 16 + 8
-        val clothG = ((dominantKey shr 4) and 0xF) * 16 + 8
-        val clothB = (dominantKey and 0xF) * 16 + 8
-
-        // 2. Маска отличий от сукна
-        val isFg = BooleanArray(cols * rows)
-        for (ry in 0 until rows) {
-            val y = top + ry * step
-            val rowOffset = y * rowStride
-            for (rx in 0 until cols) {
-                val x = left + rx * step
-                val idx = rowOffset + x * pixelStride
-                if (idx + 2 >= buffer.limit()) continue
-                val r = buffer.get(idx).toInt() and 0xFF
-                val g = buffer.get(idx + 1).toInt() and 0xFF
-                val b = buffer.get(idx + 2).toInt() and 0xFF
-                val diff = abs(r - clothR) + abs(g - clothG) + abs(b - clothB)
-                // Порог отсекает логотип POOL и лёгкую тень на сукне
-                isFg[ry * cols + rx] = diff > 95
-            }
-        }
-
-        // 3. Поиск связных пятен (шаров)
-        val visited = BooleanArray(cols * rows)
-        val queue = IntArray(cols * rows)
-
-        var bestCue: Ball? = null
-        var bestCueScore = -1f
-        val targets = mutableListOf<Ball>()
-        var nextId = 1
-
-        val expectedRadiusPx = bounds.ballRadius
-        val minCells = 5
-        val maxCells = max(60, ((expectedRadiusPx * 2.2f) / step).let { (it * it).toInt() })
-
-        for (ry in 0 until rows) {
-            for (rx in 0 until cols) {
-                val start = ry * cols + rx
-                if (!isFg[start] || visited[start]) continue
-
-                var head = 0
-                var tail = 0
-                queue[tail++] = start
-                visited[start] = true
-
-                var sumX = 0L
-                var sumY = 0L
-                var minX = rx
-                var maxX = rx
-                var minY = ry
-                var maxY = ry
-                var sumR = 0L
-                var sumG = 0L
-                var sumB = 0L
-                var whiteCells = 0
-
-                while (head < tail) {
-                    val cur = queue[head++]
-                    val cy = cur / cols
-                    val cx = cur % cols
-
-                    sumX += cx
-                    sumY += cy
-                    if (cx < minX) minX = cx
-                    if (cx > maxX) maxX = cx
-                    if (cy < minY) minY = cy
-                    if (cy > maxY) maxY = cy
-
-                    val px = left + cx * step
-                    val py = top + cy * step
-                    val idx = py * rowStride + px * pixelStride
-                    if (idx + 2 < buffer.limit()) {
-                        val r = buffer.get(idx).toInt() and 0xFF
-                        val g = buffer.get(idx + 1).toInt() and 0xFF
-                        val b = buffer.get(idx + 2).toInt() and 0xFF
-                        sumR += r
-                        sumG += g
-                        sumB += b
-                        val maxC = max(r, max(g, b))
-                        val minC = min(r, min(g, b))
-                        if (minC > 185 && (maxC - minC) < 42) {
-                            whiteCells++
-                        }
-                    }
-
-                    // 4-связные соседи
-                    if (cx > 0) {
-                        val n = cur - 1
-                        if (isFg[n] && !visited[n]) {
-                            visited[n] = true
-                            queue[tail++] = n
-                        }
-                    }
-                    if (cx + 1 < cols) {
-                        val n = cur + 1
-                        if (isFg[n] && !visited[n]) {
-                            visited[n] = true
-                            queue[tail++] = n
-                        }
-                    }
-                    if (cy > 0) {
-                        val n = cur - cols
-                        if (isFg[n] && !visited[n]) {
-                            visited[n] = true
-                            queue[tail++] = n
-                        }
-                    }
-                    if (cy + 1 < rows) {
-                        val n = cur + cols
-                        if (isFg[n] && !visited[n]) {
-                            visited[n] = true
-                            queue[tail++] = n
-                        }
-                    }
-                }
-
-                val count = tail
-                if (count < minCells || count > maxCells) continue
-
-                val bw = (maxX - minX + 1).toFloat()
-                val bh = (maxY - minY + 1).toFloat()
-                val aspect = bw / max(1f, bh)
-                // Отбрасываем вытянутые объекты (кий, линии прицела)
-                if (aspect < 0.55f || aspect > 1.85f) continue
-
-                val centerX = left + (sumX.toFloat() / count) * step
-                val centerY = top + (sumY.toFloat() / count) * step
-
-                val avgR = (sumR / count).toInt()
-                val avgG = (sumG / count).toInt()
-                val avgB = (sumB / count).toInt()
-                val hsv = FloatArray(3)
-                Color.RGBToHSV(avgR, avgG, avgB, hsv)
-                val saturation = hsv[1]
-                val value = hsv[2]
-
-                val whiteRatio = whiteCells.toFloat() / count
-                val isCueCandidate = whiteRatio > 0.35f || (saturation < 0.22f && value > 0.72f)
-
-                if (isCueCandidate) {
-                    val cueScore = whiteRatio * 2f + value - saturation
-                    if (cueScore > bestCueScore) {
-                        bestCueScore = cueScore
-                        bestCue = Ball(id = 0, position = Vec2(centerX, centerY), radius = expectedRadiusPx)
-                    }
-                } else {
-                    targets.add(Ball(id = nextId++, position = Vec2(centerX, centerY), radius = expectedRadiusPx))
-                }
-            }
-        }
-
-        return Pair(bestCue, targets)
+    private fun isBallCandidate(hsv: FloatArray, feltH: Float, feltS: Float, feltV: Float): Boolean {
+        val dh = min(abs(hsv[0] - feltH), 360f - abs(hsv[0] - feltH))
+        val ds = abs(hsv[1] - feltS)
+        val dv = abs(hsv[2] - feltV)
+        // Либо цвет сильно отличается от сукна, либо это яркий белый/чёрный шар
+        val isDifferentFromFelt = dh > 26f || ds > 0.25f || dv > 0.28f
+        val isWhiteBall = hsv[1] < 0.25f && hsv[2] > 0.72f
+        return isDifferentFromFelt || isWhiteBall
     }
 
-    private fun defaultTableBounds(
-        w: Int = screenWidth,
-        h: Int = screenHeight
-    ): TableBounds {
-        val marginX = w * 0.14f
-        val marginY = h * 0.18f
-        val radius = (minOf(w, h) * 0.025f).coerceAtLeast(18f)
-        return TableBounds(
-            left = marginX,
-            top = marginY,
-            right = w - marginX,
-            bottom = h - marginY,
-            ballRadius = radius
-        )
-    }
-
-    private fun stopProjection() {
-        virtualDisplay?.release()
-        virtualDisplay = null
-        imageReader?.close()
-        imageReader = null
-        mediaProjection?.stop()
-        mediaProjection = null
-        captureThread?.quitSafely()
-        captureThread = null
-        captureHandler = null
-    }
-
-    override fun onDestroy() {
-        stopProjection()
-        stopService(Intent(this, OverlayService::class.java))
-        AnalysisState.reset()
-        super.onDestroy()
-    }
-
-    override fun onBind(intent: Intent?): IBinder? = null
+    private data class DetectedBlob(val pos: Vec2, val whiteRatio: Float)
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -461,17 +375,20 @@ class ScreenCaptureService : Service() {
     private fun buildNotification(): Notification {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Billiard Assist активен")
-            .setContentText("Автопоиск шаров запущен")
+            .setContentText("Автопоиск шаров и расчёт траекторий")
             .setSmallIcon(android.R.drawable.ic_menu_compass)
             .setOngoing(true)
             .build()
     }
 
-    companion object {
-        const val CHANNEL_ID = "billiard_assist_capture"
-        const val NOTIFICATION_ID = 1001
-        const val EXTRA_RESULT_CODE = "extra_result_code"
-        const val EXTRA_RESULT_DATA = "extra_result_data"
-        const val ACTION_STOP = "com.billiard.assist.action.STOP"
+    override fun onDestroy() {
+        super.onDestroy()
+        stopService(Intent(this, OverlayService::class.java))
+        virtualDisplay?.release()
+        imageReader?.close()
+        mediaProjection?.stop()
+        captureThread?.quitSafely()
     }
+
+    override fun onBind(intent: Intent?): IBinder? = null
 }
