@@ -1,230 +1,400 @@
 package com.billiard.assist
 
-import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.view.Gravity
+import android.view.View
 import android.widget.Button
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.SeekBar
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
-import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.core.content.ContextCompat
+import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.lifecycleScope
 import com.billiard.assist.capture.ScreenCaptureService
+import com.billiard.assist.data.AnalysisState
 import com.billiard.assist.data.SettingsStore
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
 
-class MainActivity : ComponentActivity() {
+class MainActivity : AppCompatActivity() {
 
     private lateinit var settings: SettingsStore
-    private lateinit var statusView: TextView
+    private lateinit var statusTextView: TextView
+    private lateinit var fpsTextView: TextView
     private lateinit var lineWidthLabel: TextView
-    private lateinit var colorButton: Button
+    private lateinit var colorButtons: List<Pair<Int, View>>
 
-    private val overlayPermissionLauncher = registerForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) {
-        updateStatusText()
-    }
+    // Цвета темы (в стиле нашего логотипа)
+    private val bgColor = Color.parseColor("#0B1118")
+    private val cardColor = Color.parseColor("#131D29")
+    private val cardStroke = Color.parseColor("#1E2F42")
+    private val neonCyan = Color.parseColor("#00E5FF")
+    private val neonGreen = Color.parseColor("#39FF14")
+    private val textPrimary = Color.parseColor("#F2F7FA")
+    private val textSecondary = Color.parseColor("#8FA3B8")
+    private val dangerRed = Color.parseColor("#FF4D6D")
 
-    private val notificationPermissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) {
-        requestScreenCapture()
-    }
-
-    private val screenCaptureLauncher = registerForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
-            startCaptureService(result.resultCode, result.data!!)
-        } else {
-            Toast.makeText(this, "Захват экрана отменён", Toast.LENGTH_SHORT).show()
+    private val capturePermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+                val serviceIntent = Intent(this, ScreenCaptureService::class.java).apply {
+                    putExtra(ScreenCaptureService.EXTRA_RESULT_CODE, result.resultCode)
+                    putExtra(ScreenCaptureService.EXTRA_RESULT_DATA, result.data)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    startForegroundService(serviceIntent)
+                } else {
+                    startService(serviceIntent)
+                }
+                Toast.makeText(this, "Оверлей запущен", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, "Нужно разрешение на захват экрана", Toast.LENGTH_SHORT).show()
+            }
         }
-    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         settings = SettingsStore(this)
+        window.statusBarColor = bgColor
+        window.navigationBarColor = bgColor
+
         setContentView(buildUi())
-        updateStatusText()
-    }
 
-    override fun onResume() {
-        super.onResume()
-        updateStatusText()
-    }
-
-    private fun buildUi(): LinearLayout {
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            setBackgroundColor(Color.parseColor("#101010"))
-            setPadding(48, 96, 48, 48)
-        }
-
-        val title = TextView(this).apply {
-            text = "Billiard Assist"
-            textSize = 30f
-            setTextColor(Color.parseColor("#39FF14"))
-            typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER
-        }
-        root.addView(title)
-
-        statusView = TextView(this).apply {
-            textSize = 18f
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            setPadding(0, 24, 0, 48)
-        }
-        root.addView(statusView)
-
-        val startBtn = makeButton("ЗАПУСТИТЬ ОВЕРЛЕЙ", "#39FF14", "#000000") {
-            onStartClicked()
-        }
-        root.addView(startBtn)
-
-        val stopBtn = makeButton("ОСТАНОВИТЬ", "#FF4444", "#FFFFFF") {
-            stopCaptureService()
-        }
-        root.addView(stopBtn)
-
-        lineWidthLabel = TextView(this).apply {
-            textSize = 16f
-            setTextColor(Color.LTGRAY)
-            setPadding(0, 48, 0, 16)
-            text = "Толщина линий: ${settings.lineWidth.toInt()} px"
-        }
-        root.addView(lineWidthLabel)
-
-        val seekBar = SeekBar(this).apply {
-            max = 24
-            progress = (settings.lineWidth - 4f).toInt().coerceIn(0, 24)
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
-                    val value = (progress + 4).toFloat()
-                    settings.lineWidth = value
-                    lineWidthLabel.text = "Толщина линий: ${value.toInt()} px"
-                }
-
-                override fun onStartTrackingTouch(sb: SeekBar?) {}
-                override fun onStopTrackingTouch(sb: SeekBar?) {}
-            })
-        }
-        root.addView(
-            seekBar,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = 32 }
-        )
-
-        colorButton = makeButton(colorPresetLabel(), "#2A2A2A", "#FFFFFF") {
-            settings.colorPresetIndex = settings.colorPresetIndex + 1
-            colorButton.text = colorPresetLabel()
-            colorButton.setTextColor(settings.primaryLineColor)
-        }
-        colorButton.setTextColor(settings.primaryLineColor)
-        root.addView(colorButton)
-
-        return root
-    }
-
-    private fun makeButton(
-        label: String,
-        bgHex: String,
-        textHex: String,
-        onClick: () -> Unit
-    ): Button {
-        return Button(this).apply {
-            text = label
-            textSize = 18f
-            typeface = Typeface.DEFAULT_BOLD
-            setBackgroundColor(Color.parseColor(bgHex))
-            setTextColor(Color.parseColor(textHex))
-            setPadding(32, 32, 32, 32)
-            setOnClickListener { onClick() }
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                bottomMargin = 24
+        lifecycleScope.launch {
+            AnalysisState.state.collectLatest { analysis ->
+                statusTextView.text = analysis.statusText.ifBlank { "Готов к запуску" }
+                fpsTextView.text = if (analysis.fps > 0) "FPS: ${analysis.fps}" else "Ожидание"
             }
         }
     }
 
-    private fun colorPresetLabel(): String {
-        val names = listOf("Неон-зелёный", "Ярко-жёлтый", "Белый", "Бирюзовый")
-        val idx = settings.colorPresetIndex.coerceIn(0, names.lastIndex)
-        return "Цвет линий: ${names[idx]}"
+    private fun buildUi(): View {
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(bgColor)
+            isFillViewport = true
+        }
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(28), dp(20), dp(32))
+        }
+
+        // --- Заголовок ---
+        val badge = TextView(this).apply {
+            text = "PRO EDITION"
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(neonCyan)
+            letterSpacing = 0.14f
+        }
+        root.addView(badge)
+
+        val title = TextView(this).apply {
+            text = "BILLIARD ASSIST"
+            textSize = 30f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(textPrimary)
+            setPadding(0, dp(2), 0, dp(4))
+        }
+        root.addView(title)
+
+        val subtitle = TextView(this).apply {
+            text = "Автопоиск шаров • Магнитная привязка • Сила удара"
+            textSize = 13f
+            setTextColor(textSecondary)
+            setPadding(0, 0, 0, dp(22))
+        }
+        root.addView(subtitle)
+
+        // --- Карточка статуса ---
+        val statusCard = createCard()
+        val statusRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        val dot = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(10), dp(10)).apply {
+                marginEnd = dp(10)
+            }
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(neonGreen)
+            }
+        }
+        statusRow.addView(dot)
+
+        statusTextView = TextView(this).apply {
+            text = "Готов к запуску"
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(textPrimary)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        statusRow.addView(statusTextView)
+
+        fpsTextView = TextView(this).apply {
+            text = "Ожидание"
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(neonCyan)
+        }
+        statusRow.addView(fpsTextView)
+
+        statusCard.addView(statusRow)
+        root.addView(statusCard, cardLayoutParams())
+
+        // --- Главные кнопки управления ---
+        val startBtn = Button(this).apply {
+            text = "ЗАПУСТИТЬ ОВЕРЛЕЙ"
+            textSize = 16f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#081018"))
+            background = roundedBg(neonGreen, dp(16))
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+            setOnClickListener { startOverlayFlow() }
+        }
+        root.addView(
+            startBtn,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(8)
+                bottomMargin = dp(12)
+            }
+        )
+
+        val stopBtn = Button(this).apply {
+            text = "ОСТАНОВИТЬ"
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(dangerRed)
+            background = roundedBg(cardColor, dp(14), strokeColor = dangerRed, strokeWidth = dp(1))
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            setOnClickListener {
+                stopService(Intent(this@MainActivity, ScreenCaptureService::class.java))
+                Toast.makeText(this@MainActivity, "Оверлей остановлен", Toast.LENGTH_SHORT).show()
+            }
+        }
+        root.addView(
+            stopBtn,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(20)
+            }
+        )
+
+        // --- Карточка настроек линий ---
+        val settingsCard = createCard()
+        val settingsTitle = TextView(this).apply {
+            text = "НАСТРОЙКИ ОВЕРЛЕЯ"
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(neonCyan)
+            letterSpacing = 0.08f
+            setPadding(0, 0, 0, dp(14))
+        }
+        settingsCard.addView(settingsTitle)
+
+        // Переключатель видимости
+        val enableRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(14))
+        }
+        val enableLabel = TextView(this).apply {
+            text = "Показывать линии поверх игры"
+            textSize = 15f
+            setTextColor(textPrimary)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val enableSwitch = Switch(this).apply {
+            isChecked = settings.overlayEnabled
+            setOnCheckedChangeListener { _, isChecked ->
+                settings.overlayEnabled = isChecked
+            }
+        }
+        enableRow.addView(enableLabel)
+        enableRow.addView(enableSwitch)
+        settingsCard.addView(enableRow)
+
+        // Толщина линий
+        val currentWidth = settings.lineWidth.toInt().coerceIn(3, 18)
+        lineWidthLabel = TextView(this).apply {
+            text = "Толщина линий: ${currentWidth} px"
+            textSize = 14f
+            setTextColor(textSecondary)
+            setPadding(0, 0, 0, dp(6))
+        }
+        settingsCard.addView(lineWidthLabel)
+
+        val widthSeek = SeekBar(this).apply {
+            max = 15
+            progress = (currentWidth - 3).coerceIn(0, 15)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    val value = progress + 3
+                    settings.lineWidth = value.toFloat()
+                    lineWidthLabel.text = "Толщина линий: $value px"
+                }
+
+                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+            })
+        }
+        settingsCard.addView(widthSeek, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(16) })
+
+        // Выбор цвета
+        val colorTitle = TextView(this).apply {
+            text = "Цвет траектории"
+            textSize = 14f
+            setTextColor(textSecondary)
+            setPadding(0, 0, 0, dp(10))
+        }
+        settingsCard.addView(colorTitle)
+
+        val colorRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.START
+        }
+
+        val palette = listOf(
+            Color.parseColor("#39FF14"), // Неон-зелёный
+            Color.parseColor("#00E5FF"), // Бирюзовый
+            Color.parseColor("#FFFF00"), // Жёлтый
+            Color.parseColor("#FF4D6D")  // Розовый
+        )
+
+        colorButtons = palette.map { color ->
+            val swatch = View(this).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(42), dp(42)).apply {
+                    marginEnd = dp(14)
+                }
+                setOnClickListener {
+                    settings.primaryLineColor = color
+                    updateColorSelection(color)
+                }
+            }
+            colorRow.addView(swatch)
+            color to swatch
+        }
+        updateColorSelection(settings.primaryLineColor)
+        settingsCard.addView(colorRow)
+
+        root.addView(settingsCard, cardLayoutParams())
+
+        // --- Краткая памятка ---
+        val tipsCard = createCard()
+        val tipsTitle = TextView(this).apply {
+            text = "КАК ПОЛЬЗОВАТЬСЯ В МАТЧЕ"
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(neonCyan)
+            letterSpacing = 0.08f
+            setPadding(0, 0, 0, dp(8))
+        }
+        val tipsBody = TextView(this).apply {
+            text = "• АВТО включается сразу и сам ищет шары на столе.\n" +
+                "• РУЧНОЙ включает магнитную привязку: тапни рядом с шаром — точка сама встанет в центр.\n" +
+                "• Сверху всегда видна шкала СИЛА: XX% с учётом угла среза."
+            textSize = 13f
+            setLineSpacing(dp(4).toFloat(), 1f)
+            setTextColor(textSecondary)
+        }
+        tipsCard.addView(tipsTitle)
+        tipsCard.addView(tipsBody)
+        root.addView(tipsCard, cardLayoutParams())
+
+        scroll.addView(root)
+        return scroll
     }
 
-    private fun onStartClicked() {
+    private fun updateColorSelection(selectedColor: Int) {
+        for ((color, view) in colorButtons) {
+            val isSelected = color == selectedColor
+            view.background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(color)
+                if (isSelected) {
+                    setStroke(dp(3), Color.WHITE)
+                }
+            }
+        }
+    }
+
+    private fun startOverlayFlow() {
         if (!Settings.canDrawOverlays(this)) {
-            Toast.makeText(this, "Разреши показ поверх других приложений", Toast.LENGTH_LONG).show()
+            Toast.makeText(
+                this,
+                "Разреши показ поверх других окон",
+                Toast.LENGTH_LONG
+            ).show()
             val intent = Intent(
                 Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                 Uri.parse("package:$packageName")
             )
-            overlayPermissionLauncher.launch(intent)
+            startActivity(intent)
             return
         }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-            return
-        }
-
-        requestScreenCapture()
-    }
-
-    private fun requestScreenCapture() {
         val projectionManager =
             getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        screenCaptureLauncher.launch(projectionManager.createScreenCaptureIntent())
+        capturePermissionLauncher.launch(projectionManager.createScreenCaptureIntent())
     }
 
-    private fun startCaptureService(resultCode: Int, data: Intent) {
-        val intent = Intent(this, ScreenCaptureService::class.java).apply {
-            putExtra(ScreenCaptureService.EXTRA_RESULT_CODE, resultCode)
-            putExtra(ScreenCaptureService.EXTRA_RESULT_DATA, data)
+    private fun createCard(): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(cardColor, dp(16), strokeColor = cardStroke, strokeWidth = dp(1))
+            setPadding(dp(18), dp(16), dp(18), dp(16))
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            startForegroundService(intent)
-        } else {
-            startService(intent)
-        }
-        Toast.makeText(this, "Оверлей запущен", Toast.LENGTH_SHORT).show()
     }
 
-    private fun stopCaptureService() {
-        val intent = Intent(this, ScreenCaptureService::class.java).apply {
-            action = ScreenCaptureService.ACTION_STOP
+    private fun cardLayoutParams(): LinearLayout.LayoutParams {
+        return LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            bottomMargin = dp(16)
         }
-        startService(intent)
-        Toast.makeText(this, "Оверлей остановлен", Toast.LENGTH_SHORT).show()
     }
 
-    private fun updateStatusText() {
-        val hasOverlay = Settings.canDrawOverlays(this)
-        statusView.text = if (hasOverlay) {
-            "Разрешение на оверлей: ЕСТЬ"
-        } else {
-            "Разрешение на оверлей: НЕ ВЫДАНО"
+    private fun roundedBg(
+        fillColor: Int,
+        radiusPx: Int,
+        strokeColor: Int = Color.TRANSPARENT,
+        strokeWidth: Int = 0
+    ): GradientDrawable {
+        return GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = radiusPx.toFloat()
+            setColor(fillColor)
+            if (strokeWidth > 0) {
+                setStroke(strokeWidth, strokeColor)
+            }
         }
+    }
+
+    private fun dp(value: Int): Int {
+        return (value * resources.displayMetrics.density).toInt()
     }
 }
