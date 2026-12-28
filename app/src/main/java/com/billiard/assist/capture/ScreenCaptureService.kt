@@ -31,7 +31,6 @@ import com.billiard.assist.engine.TrajectoryEngine
 import com.billiard.assist.engine.Vec2
 import com.billiard.assist.overlay.OverlayService
 import kotlin.math.abs
-import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 
@@ -49,6 +48,12 @@ class ScreenCaptureService : Service() {
     private var imageReader: ImageReader? = null
     private var captureThread: HandlerThread? = null
     private var captureHandler: Handler? = null
+
+    private val projectionCallback = object : MediaProjection.Callback() {
+        override fun onStop() {
+            stopSelf()
+        }
+    }
 
     private lateinit var settings: SettingsStore
     private val trajectoryEngine = TrajectoryEngine()
@@ -103,6 +108,9 @@ class ScreenCaptureService : Service() {
 
         captureThread = HandlerThread("ScreenCaptureThread").apply { start() }
         captureHandler = Handler(captureThread!!.looper)
+
+        // Обязательно для Android 14+ перед createVirtualDisplay
+        mediaProjection?.registerCallback(projectionCallback, captureHandler)
 
         // Уменьшенное разрешение для высокой скорости (FPS) без нагрева телефона
         val scale = 2
@@ -352,7 +360,6 @@ class ScreenCaptureService : Service() {
         val dh = min(abs(hsv[0] - feltH), 360f - abs(hsv[0] - feltH))
         val ds = abs(hsv[1] - feltS)
         val dv = abs(hsv[2] - feltV)
-        // Либо цвет сильно отличается от сукна, либо это яркий белый/чёрный шар
         val isDifferentFromFelt = dh > 26f || ds > 0.25f || dv > 0.28f
         val isWhiteBall = hsv[1] < 0.25f && hsv[2] > 0.72f
         return isDifferentFromFelt || isWhiteBall
@@ -384,6 +391,7 @@ class ScreenCaptureService : Service() {
     override fun onDestroy() {
         super.onDestroy()
         stopService(Intent(this, OverlayService::class.java))
+        mediaProjection?.unregisterCallback(projectionCallback)
         virtualDisplay?.release()
         imageReader?.close()
         mediaProjection?.stop()
