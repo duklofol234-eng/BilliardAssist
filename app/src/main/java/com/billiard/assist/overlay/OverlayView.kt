@@ -8,6 +8,7 @@ import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.view.MotionEvent
 import android.view.View
+import com.billiard.assist.data.FrameAnalysis
 import com.billiard.assist.data.SettingsStore
 import com.billiard.assist.engine.Ball
 import com.billiard.assist.engine.ShotSolution
@@ -27,19 +28,33 @@ class OverlayView(
 
     private val trajectoryEngine = TrajectoryEngine()
 
+    private var autoMode = true
     private var editMode = false
-    /** 0 = ждём тап по битку, 1 = ждём тап по цели */
+    /** 0 = выбираем биток, 1 = выбираем цель */
     private var tapStep = 0
 
     private var tableBounds: TableBounds? = null
     private var cuePos = Vec2(0f, 0f)
     private var targetPos = Vec2(0f, 0f)
+    private var cueSnapped = false
+    private var targetSnapped = false
+
+    // Актуальный список всех найденных автопоиском шаров (для магнитной привязки)
+    private var autoCueBall: Ball? = null
+    private var autoTargetBalls: List<Ball> = emptyList()
+    private var statusText: String = "Автопоиск..."
+    private var fps: Int = 0
+
     private var ballRadius = 24f
     private var bestShot: ShotSolution? = null
     private var recommendedPowerPercent = 0
 
+    private var lastTouchX = 0f
+    private var lastTouchY = 0f
+    private val fineMoveSensitivity = 0.45f
+
     private enum class DragTarget {
-        NONE, TOP_LEFT, BOTTOM_RIGHT
+        NONE, TOP_LEFT, BOTTOM_RIGHT, TOUCHPAD
     }
 
     private var dragTarget = DragTarget.NONE
@@ -73,19 +88,31 @@ class OverlayView(
 
     private val ghostBallPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 5f
+        strokeWidth = 4f
     }
 
     private val cueBallPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
         style = Paint.Style.STROKE
-        strokeWidth = 5f
+        strokeWidth = 4f
     }
 
     private val targetHighlightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.YELLOW
         style = Paint.Style.STROKE
+        strokeWidth = 4f
+    }
+
+    private val snapRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#00E5FF")
+        style = Paint.Style.STROKE
         strokeWidth = 5f
+    }
+
+    private val crosshairPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.RED
+        style = Paint.Style.STROKE
+        strokeWidth = 2.5f
     }
 
     private val handleFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -99,13 +126,13 @@ class OverlayView(
     }
 
     private val hudBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(205, 0, 0, 0)
+        color = Color.argb(215, 0, 0, 0)
         style = Paint.Style.FILL
     }
 
     private val hudTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
-        textSize = 34f
+        textSize = 30f
         isFakeBoldText = true
     }
 
@@ -118,24 +145,67 @@ class OverlayView(
         style = Paint.Style.FILL
     }
 
-    fun setEditMode(enabled: Boolean) {
-        editMode = enabled
-        tapStep = 0
-        dragTarget = DragTarget.NONE
-        if (!enabled) {
+    /**
+     * Всегда обновляем координаты найденных шаров, чтобы в ручном режиме
+     * работала магнитная привязка к ближайшему кругу.
+     */
+    fun updateFromAnalysis(analysis: FrameAnalysis) {
+        val b = analysis.tableBounds ?: tableBounds
+        if (b != null && !editMode) {
+            tableBounds = b
+        }
+        autoCueBall = analysis.cueBall
+        autoTargetBalls = analysis.targetBalls
+        statusText = analysis.statusText
+        fps = analysis.fps
+
+        if (autoMode && !editMode && tableBounds != null) {
+            bestShot = analysis.bestShot
+            recommendedPowerPercent = computePowerPercent(bestShot, tableBounds!!, analysis.cueBall?.position)
+        }
+        postInvalidate()
+    }
+
+    fun onControlButtonClicked() {
+        if (!editMode) {
+            autoMode = false
+            editMode = true
+            tapStep = 0
+            cueSnapped = false
+            targetSnapped = false
+            // Если автопоиск уже нашёл биток — сразу стартуем с него
+            autoCueBall?.let {
+                cuePos = it.position
+                cueSnapped = true
+            }
+        } else if (tapStep == 0) {
+            tapStep = 1
+        } else {
+            editMode = false
+            tapStep = 0
             tableBounds?.let { settings.saveTableBounds(it) }
         }
+        dragTarget = DragTarget.NONE
+        recalculateManualShot()
         notifyMode()
         invalidate()
     }
 
-    fun isEditMode(): Boolean = editMode
+    fun enableAutoMode() {
+        autoMode = true
+        editMode = false
+        tapStep = 0
+        dragTarget = DragTarget.NONE
+        notifyMode()
+        invalidate()
+    }
 
     private fun notifyMode() {
         val label = when {
-            !editMode -> "ЗАДАТЬ УДАР"
-            tapStep == 0 -> "ТАП: БИТОК"
-            else -> "ТАП: ЦЕЛЬ"
+            editMode && tapStep == 0 -> "ДАЛЕЕ: ЦЕЛЬ"
+            editMode -> "ГОТОВО"
+            autoMode -> "РУЧНОЙ"
+            else -> "ЗАДАТЬ УДАР"
         }
         onModeChanged?.invoke(editMode, label)
     }
@@ -164,10 +234,10 @@ class OverlayView(
         val b = tableBounds!!
         cuePos = Vec2(b.left + b.width * 0.35f, b.top + b.height * 0.5f)
         targetPos = Vec2(b.left + b.width * 0.65f, b.top + b.height * 0.5f)
-        recalculateShot()
+        if (!autoMode) recalculateManualShot()
     }
 
-    private fun recalculateShot() {
+    private fun recalculateManualShot() {
         val b = tableBounds ?: return
         val cue = Ball(id = 0, position = cuePos, radius = b.ballRadius)
         val target = Ball(id = 1, position = targetPos, radius = b.ballRadius)
@@ -177,25 +247,40 @@ class OverlayView(
             table = b
         )
         bestShot = shot
-        recommendedPowerPercent = computePowerPercent(shot, b)
+        recommendedPowerPercent = computePowerPercent(shot, b, cuePos)
     }
 
-    /**
-     * Расчёт рекомендуемой силы удара в процентах (18% .. 100%).
-     * Учитывает дистанцию битка до точки удара, дистанцию прицельного шара до лузы
-     * и потерю энергии на угле среза.
-     */
-    private fun computePowerPercent(shot: ShotSolution?, b: TableBounds): Int {
-        if (shot == null) return 0
+    private fun findNearestDetectedBall(point: Vec2, maxRadius: Float): Vec2? {
+        var bestPos: Vec2? = null
+        var bestDist = maxRadius
+
+        autoCueBall?.let { ball ->
+            val d = point.distanceTo(ball.position)
+            if (d < bestDist) {
+                bestDist = d
+                bestPos = ball.position
+            }
+        }
+        for (ball in autoTargetBalls) {
+            val d = point.distanceTo(ball.position)
+            if (d < bestDist) {
+                bestDist = d
+                bestPos = ball.position
+            }
+        }
+        return bestPos
+    }
+
+    private fun computePowerPercent(shot: ShotSolution?, b: TableBounds, cueOrigin: Vec2?): Int {
+        if (shot == null || cueOrigin == null) return 0
         val tableDiag = max(1f, hypot(b.width, b.height))
 
-        val cueDist = cuePos.distanceTo(shot.ghostBall)
+        val cueDist = cueOrigin.distanceTo(shot.ghostBall)
         val targetDist = shot.targetBall.position.distanceTo(shot.pocket)
 
         val normCue = cueDist / tableDiag
         val normTarget = targetDist / tableDiag
 
-        // При сильном срезе (маленький cutCos) нужно чуть сильнее толкнуть биток
         val cutCosSafe = shot.cutCos.coerceIn(0.25f, 1.0f)
         val cutFactor = 1.0f / cutCosSafe
 
@@ -205,9 +290,9 @@ class OverlayView(
 
     private fun powerColor(percent: Int): Int {
         return when {
-            percent <= 45 -> Color.parseColor("#39FF14") // Зелёный — мягко
-            percent <= 72 -> Color.parseColor("#FFFF00") // Жёлтый — средне
-            else -> Color.parseColor("#FF4444")          // Красный — сильно
+            percent <= 45 -> Color.parseColor("#39FF14")
+            percent <= 72 -> Color.parseColor("#FFFF00")
+            else -> Color.parseColor("#FF4444")
         }
     }
 
@@ -245,30 +330,67 @@ class OverlayView(
             canvas.drawCircle(shot.ghostBall.x, shot.ghostBall.y, shot.targetBall.radius, ghostBallPaint)
         }
 
-        canvas.drawCircle(cuePos.x, cuePos.y, b.ballRadius, cueBallPaint)
-        canvas.drawCircle(targetPos.x, targetPos.y, b.ballRadius + 4f, targetHighlightPaint)
+        if (autoMode && !editMode) {
+            autoCueBall?.let {
+                canvas.drawCircle(it.position.x, it.position.y, b.ballRadius, cueBallPaint)
+                drawCrosshair(canvas, it.position.x, it.position.y, b.ballRadius)
+            }
+            for (t in autoTargetBalls) {
+                canvas.drawCircle(t.position.x, t.position.y, b.ballRadius + 2f, targetHighlightPaint)
+            }
+            drawStatusHud(canvas)
+        } else {
+            // Биток
+            canvas.drawCircle(cuePos.x, cuePos.y, b.ballRadius, cueBallPaint)
+            if (cueSnapped) {
+                canvas.drawCircle(cuePos.x, cuePos.y, b.ballRadius + 8f, snapRingPaint)
+            }
+            drawCrosshair(canvas, cuePos.x, cuePos.y, b.ballRadius)
 
-        // Плашка с силой удара и полосой (всегда видна, когда удар найден)
+            // Цель
+            canvas.drawCircle(targetPos.x, targetPos.y, b.ballRadius + 2f, targetHighlightPaint)
+            if (targetSnapped) {
+                canvas.drawCircle(targetPos.x, targetPos.y, b.ballRadius + 10f, snapRingPaint)
+            }
+            drawCrosshair(canvas, targetPos.x, targetPos.y, b.ballRadius)
+        }
+
         if (bestShot != null && recommendedPowerPercent > 0) {
             drawPowerHud(canvas, recommendedPowerPercent)
         }
 
         if (editMode) {
-            // Углы стола для разовой калибровки
             drawHandle(canvas, b.left, b.top, Color.CYAN)
             drawHandle(canvas, b.right, b.bottom, Color.CYAN)
 
-            val hint = if (tapStep == 0) {
-                "1/2: Тапни по БИТКУ (белый)"
-            } else {
-                "2/2: Тапни по ЦЕЛИ (жёлтый)"
+            val snapState = if (tapStep == 0) cueSnapped else targetSnapped
+            val hint = when {
+                tapStep == 0 && snapState -> "1/2: БИТОК ПРИМАГНИЧЕН! Нажми ДАЛЕЕ"
+                tapStep == 0 -> "1/2: Тапни РЯДОМ с БИТКОМ (сам притянет)"
+                snapState -> "2/2: ЦЕЛЬ ПРИМАГНИЧЕНА! Нажми ГОТОВО"
+                else -> "2/2: Тапни РЯДОМ с ЦЕЛЬЮ (сам притянет)"
             }
             val tw = hudTextPaint.measureText(hint)
             val left = (width - tw) * 0.5f - 24f
             val top = 96f
-            canvas.drawRoundRect(left, top, left + tw + 48f, top + 56f, 16f, 16f, hudBgPaint)
-            canvas.drawText(hint, left + 24f, top + 40f, hudTextPaint)
+            canvas.drawRoundRect(left, top, left + tw + 48f, top + 54f, 16f, 16f, hudBgPaint)
+            canvas.drawText(hint, left + 24f, top + 37f, hudTextPaint)
         }
+    }
+
+    private fun drawStatusHud(canvas: Canvas) {
+        val text = "$statusText | FPS: $fps"
+        val tw = hudTextPaint.measureText(text)
+        val left = 24f
+        val top = 90f
+        canvas.drawRoundRect(left, top, left + tw + 36f, top + 46f, 12f, 12f, hudBgPaint)
+        canvas.drawText(text, left + 18f, top + 33f, hudTextPaint)
+    }
+
+    private fun drawCrosshair(canvas: Canvas, cx: Float, cy: Float, radius: Float) {
+        val len = radius * 0.55f
+        canvas.drawLine(cx - len, cy, cx + len, cy, crosshairPaint)
+        canvas.drawLine(cx, cy - len, cx, cy + len, crosshairPaint)
     }
 
     private fun drawPowerHud(canvas: Canvas, percent: Int) {
@@ -278,18 +400,18 @@ class OverlayView(
 
         val left = 24f
         val top = 24f
-        val barW = 190f
+        val barW = 180f
         val right = left + textW + barW + 64f
-        val bottom = top + 58f
+        val bottom = top + 56f
 
         canvas.drawRoundRect(left, top, right, bottom, 16f, 16f, hudBgPaint)
         hudTextPaint.color = barColor
-        canvas.drawText(label, left + 20f, top + 41f, hudTextPaint)
+        canvas.drawText(label, left + 20f, top + 39f, hudTextPaint)
         hudTextPaint.color = Color.WHITE
 
         val barLeft = left + textW + 40f
-        val barTop = top + 18f
-        val barBottom = bottom - 18f
+        val barTop = top + 17f
+        val barBottom = bottom - 17f
         canvas.drawRoundRect(barLeft, barTop, barLeft + barW, barBottom, 10f, 10f, powerBarBgPaint)
 
         val fillW = barW * (percent / 100f).coerceIn(0f, 1f)
@@ -310,73 +432,90 @@ class OverlayView(
         val x = event.x
         val y = event.y
         val cornerHitRadius = 75f
+        val snapRadius = b.ballRadius * 4.5f // Радиус магнитной привязки
 
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                // Если тапнули по голубому углу стола — двигаем угол
-                if (near(x, y, b.left, b.top, cornerHitRadius)) {
-                    dragTarget = DragTarget.TOP_LEFT
-                    return true
-                }
-                if (near(x, y, b.right, b.bottom, cornerHitRadius)) {
-                    dragTarget = DragTarget.BOTTOM_RIGHT
-                    return true
+                lastTouchX = x
+                lastTouchY = y
+                dragTarget = when {
+                    near(x, y, b.left, b.top, cornerHitRadius) -> DragTarget.TOP_LEFT
+                    near(x, y, b.right, b.bottom, cornerHitRadius) -> DragTarget.BOTTOM_RIGHT
+                    else -> DragTarget.TOUCHPAD
                 }
 
-                // Быстрая постановка в 2 тапа: сначала биток, потом цель
-                val clamped = Vec2(
-                    x.coerceIn(b.left + b.ballRadius, b.right - b.ballRadius),
-                    y.coerceIn(b.top + b.ballRadius, b.bottom - b.ballRadius)
-                )
-
-                if (tapStep == 0) {
-                    cuePos = clamped
-                    tapStep = 1
-                    recalculateShot()
-                    notifyMode()
-                    invalidate()
-                } else {
-                    targetPos = clamped
-                    tapStep = 0
-                    editMode = false
-                    recalculateShot()
-                    settings.saveTableBounds(b)
-                    notifyMode()
+                // Сразу при первом тапе пытаемся примагнититься к ближайшему найденному шару
+                if (dragTarget == DragTarget.TOUCHPAD) {
+                    val touchPoint = Vec2(x, y)
+                    val snapped = findNearestDetectedBall(touchPoint, snapRadius)
+                    val clamped = Vec2(
+                        x.coerceIn(b.left + b.ballRadius, b.right - b.ballRadius),
+                        y.coerceIn(b.top + b.ballRadius, b.bottom - b.ballRadius)
+                    )
+                    if (tapStep == 0) {
+                        cuePos = snapped ?: clamped
+                        cueSnapped = snapped != null
+                    } else {
+                        targetPos = snapped ?: clamped
+                        targetSnapped = snapped != null
+                    }
+                    recalculateManualShot()
                     invalidate()
                 }
                 return true
             }
 
             MotionEvent.ACTION_MOVE -> {
+                val dx = x - lastTouchX
+                val dy = y - lastTouchY
+                lastTouchX = x
+                lastTouchY = y
+
                 when (dragTarget) {
                     DragTarget.TOP_LEFT -> {
                         val newLeft = x.coerceIn(0f, b.right - 200f)
                         val newTop = y.coerceIn(0f, b.bottom - 200f)
                         tableBounds = b.copy(left = newLeft, top = newTop)
-                        recalculateShot()
-                        invalidate()
-                        return true
                     }
 
                     DragTarget.BOTTOM_RIGHT -> {
                         val newRight = x.coerceIn(b.left + 200f, width.toFloat())
                         val newBottom = y.coerceIn(b.top + 200f, height.toFloat())
                         tableBounds = b.copy(right = newRight, bottom = newBottom)
-                        recalculateShot()
-                        invalidate()
-                        return true
+                    }
+
+                    DragTarget.TOUCHPAD -> {
+                        // Плавная доводка без магнита, если нужно поправить вручную
+                        val moveX = dx * fineMoveSensitivity
+                        val moveY = dy * fineMoveSensitivity
+                        if (tapStep == 0) {
+                            cuePos = Vec2(
+                                (cuePos.x + moveX).coerceIn(b.left + b.ballRadius, b.right - b.ballRadius),
+                                (cuePos.y + moveY).coerceIn(b.top + b.ballRadius, b.bottom - b.ballRadius)
+                            )
+                            cueSnapped = false
+                        } else {
+                            targetPos = Vec2(
+                                (targetPos.x + moveX).coerceIn(b.left + b.ballRadius, b.right - b.ballRadius),
+                                (targetPos.y + moveY).coerceIn(b.top + b.ballRadius, b.bottom - b.ballRadius)
+                            )
+                            targetSnapped = false
+                        }
                     }
 
                     DragTarget.NONE -> return false
                 }
+                recalculateManualShot()
+                invalidate()
+                return true
             }
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                if (dragTarget != DragTarget.NONE) {
+                if (dragTarget == DragTarget.TOP_LEFT || dragTarget == DragTarget.BOTTOM_RIGHT) {
                     tableBounds?.let { settings.saveTableBounds(it) }
-                    dragTarget = DragTarget.NONE
-                    return true
                 }
+                dragTarget = DragTarget.NONE
+                return true
             }
         }
         return false
