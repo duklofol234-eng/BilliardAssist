@@ -290,7 +290,6 @@ class MainActivity : ComponentActivity() {
                     marginEnd = dp(14)
                 }
                 setOnClickListener {
-                    settings.primaryLineColor = color
                     updateColorSelection(color)
                 }
             }
