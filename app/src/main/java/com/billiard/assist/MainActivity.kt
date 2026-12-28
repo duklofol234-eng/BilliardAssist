@@ -20,8 +20,8 @@ import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import com.billiard.assist.capture.ScreenCaptureService
 import com.billiard.assist.data.AnalysisState
@@ -29,7 +29,7 @@ import com.billiard.assist.data.SettingsStore
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
-class MainActivity : AppCompatActivity() {
+class MainActivity : ComponentActivity() {
 
     private lateinit var settings: SettingsStore
     private lateinit var statusTextView: TextView
