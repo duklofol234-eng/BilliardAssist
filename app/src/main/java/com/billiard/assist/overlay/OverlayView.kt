@@ -27,6 +27,11 @@ class OverlayView(
     private val onModeChanged: ((editMode: Boolean, stepLabel: String) -> Unit)? = null
 ) : View(context) {
 
+    // Поправка отрисовки под вырез камеры Redmi 12 (не ломает магнит!)
+    // Если кольца всё ещё чуть правее — уменьшай (-60f, -70f), если левее — увеличивай (-30f, -20f)
+    private val shiftX = -50f
+    private val shiftY = 0f
+
     private val trajectoryEngine = TrajectoryEngine()
     private val density = context.resources.displayMetrics.density
 
@@ -37,11 +42,6 @@ class OverlayView(
     private var tableBounds: TableBounds? = null
     private var cuePos = Vec2(0f, 0f)
     private var targetPos = Vec2(0f, 0f)
-
-    // Смещение окна оверлея относительно полного экрана (компенсирует вырез камеры / чёрные полосы)
-    private var overlayOffsetX = 0f
-    private var overlayOffsetY = 0f
-    private val screenLoc = IntArray(2)
 
     // "Сырые" позиции пальца (без магнита) — нужны, чтобы можно было оторваться от шара.
     private var cueRaw = Vec2(0f, 0f)
@@ -204,32 +204,14 @@ class OverlayView(
         style = Paint.Style.FILL
     }
 
-    private fun refreshOverlayOffset() {
-        getLocationOnScreen(screenLoc)
-        overlayOffsetX = screenLoc[0].toFloat()
-        overlayOffsetY = screenLoc[1].toFloat()
-    }
-
-    private fun toLocal(p: Vec2): Vec2 = Vec2(p.x - overlayOffsetX, p.y - overlayOffsetY)
-
-    private fun toLocalBall(ball: Ball): Ball = ball.copy(position = toLocal(ball.position))
-
     fun updateFromAnalysis(analysis: FrameAnalysis) {
-        refreshOverlayOffset()
-
-        val b = analysis.tableBounds
+        val b = analysis.tableBounds ?: tableBounds
         if (b != null && !editMode) {
-            tableBounds = b.copy(
-                left = b.left - overlayOffsetX,
-                top = b.top - overlayOffsetY,
-                right = b.right - overlayOffsetX,
-                bottom = b.bottom - overlayOffsetY
-            )
+            tableBounds = b
         }
 
-        // Удерживаем последние найденные шары ~1.5 c, чтобы привязка не пропадала на плохих кадрах.
         val now = SystemClock.uptimeMillis()
-        val newCue = analysis.cueBall?.let { toLocalBall(it) }
+        val newCue = analysis.cueBall
         if (newCue != null) {
             autoCueBall = newCue
             lastCueSeenAt = now
@@ -237,7 +219,7 @@ class OverlayView(
             autoCueBall = null
         }
 
-        val newTargets = analysis.targetBalls.map { toLocalBall(it) }
+        val newTargets = analysis.targetBalls
         if (newTargets.isNotEmpty()) {
             autoTargetBalls = newTargets
             lastTargetsSeenAt = now
@@ -251,7 +233,7 @@ class OverlayView(
         val tb = tableBounds
         if (autoMode && !editMode && tb != null) {
             bestShot = analysis.bestShot
-            recommendedPowerPercent = computePowerPercent(bestShot, tb, newCue?.position)
+            recommendedPowerPercent = computePowerPercent(bestShot, tb, analysis.cueBall?.position)
         }
         postInvalidate()
     }
@@ -305,15 +287,9 @@ class OverlayView(
         onModeChanged?.invoke(editMode, label)
     }
 
-    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
-        super.onLayout(changed, left, top, right, bottom)
-        refreshOverlayOffset()
-    }
-
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         if (w <= 0 || h <= 0) return
-        refreshOverlayOffset()
 
         val saved = settings.loadTableBounds()
         if (saved != null) {
@@ -353,11 +329,6 @@ class OverlayView(
         recommendedPowerPercent = computePowerPercent(shot, b, cuePos)
     }
 
-    // ------------------------------------------------------------------------------------
-    //  Магнитная привязка
-    // ------------------------------------------------------------------------------------
-
-    /** Радиус захвата при тапе: не меньше 5 радиусов шара и не меньше ~56dp. */
     private fun snapCaptureRadius(b: TableBounds): Float {
         return max(b.ballRadius * 5f, 56f * density)
     }
@@ -415,8 +386,6 @@ class OverlayView(
         )
     }
 
-    // ------------------------------------------------------------------------------------
-
     private fun computePowerPercent(shot: ShotSolution?, b: TableBounds, cueOrigin: Vec2?): Int {
         if (shot == null || cueOrigin == null) return 0
         val tableDiag = max(1f, hypot(b.width, b.height))
@@ -458,47 +427,46 @@ class OverlayView(
 
         canvas.drawRect(b.left, b.top, b.right, b.bottom, tablePaint)
 
+        // Отрисовка траектории и шаров со сдвигом shiftX/shiftY
         bestShot?.let { shot ->
-            val ox = if (autoMode && !editMode) overlayOffsetX else 0f
-            val oy = if (autoMode && !editMode) overlayOffsetY else 0f
             for (seg in shot.cuePath) {
-                canvas.drawLine(seg.start.x - ox, seg.start.y - oy, seg.end.x - ox, seg.end.y - oy, primaryOutlinePaint)
-                canvas.drawLine(seg.start.x - ox, seg.start.y - oy, seg.end.x - ox, seg.end.y - oy, primaryLinePaint)
+                canvas.drawLine(seg.start.x + shiftX, seg.start.y + shiftY, seg.end.x + shiftX, seg.end.y + shiftY, primaryOutlinePaint)
+                canvas.drawLine(seg.start.x + shiftX, seg.start.y + shiftY, seg.end.x + shiftX, seg.end.y + shiftY, primaryLinePaint)
             }
 
             shot.targetPath.forEachIndexed { index, seg ->
                 if (index == 0) {
-                    canvas.drawLine(seg.start.x - ox, seg.start.y - oy, seg.end.x - ox, seg.end.y - oy, primaryOutlinePaint)
-                    canvas.drawLine(seg.start.x - ox, seg.start.y - oy, seg.end.x - ox, seg.end.y - oy, primaryLinePaint)
+                    canvas.drawLine(seg.start.x + shiftX, seg.start.y + shiftY, seg.end.x + shiftX, seg.end.y + shiftY, primaryOutlinePaint)
+                    canvas.drawLine(seg.start.x + shiftX, seg.start.y + shiftY, seg.end.x + shiftX, seg.end.y + shiftY, primaryLinePaint)
                 } else {
-                    canvas.drawLine(seg.start.x - ox, seg.start.y - oy, seg.end.x - ox, seg.end.y - oy, bounceLinePaint)
+                    canvas.drawLine(seg.start.x + shiftX, seg.start.y + shiftY, seg.end.x + shiftX, seg.end.y + shiftY, bounceLinePaint)
                 }
             }
 
-            canvas.drawCircle(shot.ghostBall.x - ox, shot.ghostBall.y - oy, shot.targetBall.radius, ghostBallPaint)
+            canvas.drawCircle(shot.ghostBall.x + shiftX, shot.ghostBall.y + shiftY, shot.targetBall.radius, ghostBallPaint)
         }
 
         if (autoMode && !editMode) {
             val cue = autoCueBall
             if (cue != null) {
-                canvas.drawCircle(cue.position.x, cue.position.y, b.ballRadius, cueBallPaint)
-                drawCrosshair(canvas, cue.position.x, cue.position.y, b.ballRadius)
+                canvas.drawCircle(cue.position.x + shiftX, cue.position.y + shiftY, b.ballRadius, cueBallPaint)
+                drawCrosshair(canvas, cue.position.x + shiftX, cue.position.y + shiftY, b.ballRadius)
             }
             for (t in autoTargetBalls) {
-                canvas.drawCircle(t.position.x, t.position.y, b.ballRadius + 2f, targetHighlightPaint)
+                canvas.drawCircle(t.position.x + shiftX, t.position.y + shiftY, b.ballRadius + 2f, targetHighlightPaint)
             }
             drawStatusHud(canvas)
         } else {
             if (editMode) drawDetectedCandidates(canvas, b)
 
-            canvas.drawCircle(cuePos.x, cuePos.y, b.ballRadius, cueBallPaint)
-            drawCrosshair(canvas, cuePos.x, cuePos.y, b.ballRadius)
+            canvas.drawCircle(cuePos.x + shiftX, cuePos.y + shiftY, b.ballRadius, cueBallPaint)
+            drawCrosshair(canvas, cuePos.x + shiftX, cuePos.y + shiftY, b.ballRadius)
 
-            canvas.drawCircle(targetPos.x, targetPos.y, b.ballRadius + 2f, targetHighlightPaint)
-            drawCrosshair(canvas, targetPos.x, targetPos.y, b.ballRadius)
+            canvas.drawCircle(targetPos.x + shiftX, targetPos.y + shiftY, b.ballRadius + 2f, targetHighlightPaint)
+            drawCrosshair(canvas, targetPos.x + shiftX, targetPos.y + shiftY, b.ballRadius)
 
-            if (cueSnapped) drawSnapConfirm(canvas, cuePos, b.ballRadius)
-            if (targetSnapped) drawSnapConfirm(canvas, targetPos, b.ballRadius + 2f)
+            if (cueSnapped) drawSnapConfirm(canvas, Vec2(cuePos.x + shiftX, cuePos.y + shiftY), b.ballRadius)
+            if (targetSnapped) drawSnapConfirm(canvas, Vec2(targetPos.x + shiftX, targetPos.y + shiftY), b.ballRadius + 2f)
 
             if (editMode && touching && dragTarget == DragTarget.TOUCHPAD) {
                 drawTouchGuide(canvas, b)
@@ -539,11 +507,11 @@ class OverlayView(
     private fun drawDetectedCandidates(canvas: Canvas, b: TableBounds) {
         val cue = autoCueBall
         if (cue != null) {
-            canvas.drawCircle(cue.position.x, cue.position.y, b.ballRadius + 4f, candidatePaint)
+            canvas.drawCircle(cue.position.x + shiftX, cue.position.y + shiftY, b.ballRadius + 4f, candidatePaint)
         }
         val targets = autoTargetBalls
         for (t in targets) {
-            canvas.drawCircle(t.position.x, t.position.y, b.ballRadius + 4f, candidatePaint)
+            canvas.drawCircle(t.position.x + shiftX, t.position.y + shiftY, b.ballRadius + 4f, candidatePaint)
         }
     }
 
@@ -552,7 +520,7 @@ class OverlayView(
         canvas.drawCircle(touchPoint.x, touchPoint.y, radius, captureZonePaint)
         val ball = findNearestDetectedBall(touchPoint, radius, tapStep == 0, b.ballRadius)
         if (ball != null) {
-            canvas.drawLine(touchPoint.x, touchPoint.y, ball.x, ball.y, magnetLinePaint)
+            canvas.drawLine(touchPoint.x, touchPoint.y, ball.x + shiftX, ball.y + shiftY, magnetLinePaint)
         }
     }
 
