@@ -38,6 +38,11 @@ class OverlayView(
     private var cuePos = Vec2(0f, 0f)
     private var targetPos = Vec2(0f, 0f)
 
+    // Смещение окна оверлея относительно полного экрана (компенсирует вырез камеры / чёрные полосы)
+    private var overlayOffsetX = 0f
+    private var overlayOffsetY = 0f
+    private val screenLoc = IntArray(2)
+
     // "Сырые" позиции пальца (без магнита) — нужны, чтобы можно было оторваться от шара.
     private var cueRaw = Vec2(0f, 0f)
     private var targetRaw = Vec2(0f, 0f)
@@ -199,22 +204,40 @@ class OverlayView(
         style = Paint.Style.FILL
     }
 
+    private fun refreshOverlayOffset() {
+        getLocationOnScreen(screenLoc)
+        overlayOffsetX = screenLoc[0].toFloat()
+        overlayOffsetY = screenLoc[1].toFloat()
+    }
+
+    private fun toLocal(p: Vec2): Vec2 = Vec2(p.x - overlayOffsetX, p.y - overlayOffsetY)
+
+    private fun toLocalBall(ball: Ball): Ball = ball.copy(position = toLocal(ball.position))
+
     fun updateFromAnalysis(analysis: FrameAnalysis) {
-        val b = analysis.tableBounds ?: tableBounds
+        refreshOverlayOffset()
+
+        val b = analysis.tableBounds
         if (b != null && !editMode) {
-            tableBounds = b
+            tableBounds = b.copy(
+                left = b.left - overlayOffsetX,
+                top = b.top - overlayOffsetY,
+                right = b.right - overlayOffsetX,
+                bottom = b.bottom - overlayOffsetY
+            )
         }
 
         // Удерживаем последние найденные шары ~1.5 c, чтобы привязка не пропадала на плохих кадрах.
         val now = SystemClock.uptimeMillis()
-        val newCue = analysis.cueBall
+        val newCue = analysis.cueBall?.let { toLocalBall(it) }
         if (newCue != null) {
             autoCueBall = newCue
             lastCueSeenAt = now
         } else if (now - lastCueSeenAt > detectionHoldMs) {
             autoCueBall = null
         }
-        val newTargets = analysis.targetBalls
+
+        val newTargets = analysis.targetBalls.map { toLocalBall(it) }
         if (newTargets.isNotEmpty()) {
             autoTargetBalls = newTargets
             lastTargetsSeenAt = now
@@ -228,7 +251,7 @@ class OverlayView(
         val tb = tableBounds
         if (autoMode && !editMode && tb != null) {
             bestShot = analysis.bestShot
-            recommendedPowerPercent = computePowerPercent(bestShot, tb, analysis.cueBall?.position)
+            recommendedPowerPercent = computePowerPercent(bestShot, tb, newCue?.position)
         }
         postInvalidate()
     }
@@ -282,9 +305,15 @@ class OverlayView(
         onModeChanged?.invoke(editMode, label)
     }
 
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        super.onLayout(changed, left, top, right, bottom)
+        refreshOverlayOffset()
+    }
+
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         if (w <= 0 || h <= 0) return
+        refreshOverlayOffset()
 
         val saved = settings.loadTableBounds()
         if (saved != null) {
@@ -333,11 +362,6 @@ class OverlayView(
         return max(b.ballRadius * 5f, 56f * density)
     }
 
-    /**
-     * Ближайший найденный шар в радиусе maxRadius.
-     * Для битка (forCue=true) приоритет у найденного битка (его расстояние "уменьшается" на 30%).
-     * Для цели биток и шар под уже выбранным битком исключаются.
-     */
     private fun findNearestDetectedBall(
         point: Vec2,
         maxRadius: Float,
@@ -370,10 +394,6 @@ class OverlayView(
         return bestPos
     }
 
-    /**
-     * Магнит с гистерезисом: если точка уже прилипла, держим её, пока "сырой" палец не уйдёт
-     * дальше 1.3 радиуса шара; если не прилипла — прилипаем, когда палец подошёл на 0.8 радиуса.
-     */
     private fun resolveMagnet(
         raw: Vec2,
         wasSnapped: Boolean,
@@ -439,21 +459,23 @@ class OverlayView(
         canvas.drawRect(b.left, b.top, b.right, b.bottom, tablePaint)
 
         bestShot?.let { shot ->
+            val ox = if (autoMode && !editMode) overlayOffsetX else 0f
+            val oy = if (autoMode && !editMode) overlayOffsetY else 0f
             for (seg in shot.cuePath) {
-                canvas.drawLine(seg.start.x, seg.start.y, seg.end.x, seg.end.y, primaryOutlinePaint)
-                canvas.drawLine(seg.start.x, seg.start.y, seg.end.x, seg.end.y, primaryLinePaint)
+                canvas.drawLine(seg.start.x - ox, seg.start.y - oy, seg.end.x - ox, seg.end.y - oy, primaryOutlinePaint)
+                canvas.drawLine(seg.start.x - ox, seg.start.y - oy, seg.end.x - ox, seg.end.y - oy, primaryLinePaint)
             }
 
             shot.targetPath.forEachIndexed { index, seg ->
                 if (index == 0) {
-                    canvas.drawLine(seg.start.x, seg.start.y, seg.end.x, seg.end.y, primaryOutlinePaint)
-                    canvas.drawLine(seg.start.x, seg.start.y, seg.end.x, seg.end.y, primaryLinePaint)
+                    canvas.drawLine(seg.start.x - ox, seg.start.y - oy, seg.end.x - ox, seg.end.y - oy, primaryOutlinePaint)
+                    canvas.drawLine(seg.start.x - ox, seg.start.y - oy, seg.end.x - ox, seg.end.y - oy, primaryLinePaint)
                 } else {
-                    canvas.drawLine(seg.start.x, seg.start.y, seg.end.x, seg.end.y, bounceLinePaint)
+                    canvas.drawLine(seg.start.x - ox, seg.start.y - oy, seg.end.x - ox, seg.end.y - oy, bounceLinePaint)
                 }
             }
 
-            canvas.drawCircle(shot.ghostBall.x, shot.ghostBall.y, shot.targetBall.radius, ghostBallPaint)
+            canvas.drawCircle(shot.ghostBall.x - ox, shot.ghostBall.y - oy, shot.targetBall.radius, ghostBallPaint)
         }
 
         if (autoMode && !editMode) {
@@ -508,14 +530,12 @@ class OverlayView(
             canvas.drawRoundRect(left, top, left + tw + 48f, top + 54f, 16f, 16f, hudBgPaint)
             canvas.drawText(hint, left + 24f, top + 37f, hudTextPaint)
 
-            // Анимация пульсирующего кольца требует постоянной перерисовки только в режиме правки.
             if (cueSnapped || targetSnapped || touching || now < snapMissUntil) {
                 postInvalidateOnAnimation()
             }
         }
     }
 
-    /** Все найденные автодетектором шары: тонкие пунктирные кольца — видно, к чему можно притянуть. */
     private fun drawDetectedCandidates(canvas: Canvas, b: TableBounds) {
         val cue = autoCueBall
         if (cue != null) {
@@ -527,7 +547,6 @@ class OverlayView(
         }
     }
 
-    /** Зона захвата вокруг пальца и линия к шару, который сейчас притянется. */
     private fun drawTouchGuide(canvas: Canvas, b: TableBounds) {
         val radius = snapCaptureRadius(b)
         canvas.drawCircle(touchPoint.x, touchPoint.y, radius, captureZonePaint)
@@ -537,7 +556,6 @@ class OverlayView(
         }
     }
 
-    /** Кольцо подтверждения: сплошное зелёное + пульсирующее + вспышка при захвате + галочка. */
     private fun drawSnapConfirm(canvas: Canvas, p: Vec2, radius: Float) {
         val now = SystemClock.uptimeMillis()
         val phase = (now % 1000L) / 1000f
@@ -624,13 +642,10 @@ class OverlayView(
                 touchPoint = Vec2(x, y)
                 touching = true
 
-                // Если шар ближе углового маркера — тап считаем привязкой к шару, а не перетаскиванием угла.
-                val ballRightUnderFinger =
-                    findNearestDetectedBall(touchPoint, b.ballRadius * 1.2f, tapStep == 0, b.ballRadius) != null
-
+                // Угловые маркеры всегда приоритетнее магнита
                 dragTarget = when {
-                    !ballRightUnderFinger && near(x, y, b.left, b.top, cornerHitRadius) -> DragTarget.TOP_LEFT
-                    !ballRightUnderFinger && near(x, y, b.right, b.bottom, cornerHitRadius) -> DragTarget.BOTTOM_RIGHT
+                    near(x, y, b.left, b.top, cornerHitRadius) -> DragTarget.TOP_LEFT
+                    near(x, y, b.right, b.bottom, cornerHitRadius) -> DragTarget.BOTTOM_RIGHT
                     else -> DragTarget.TOUCHPAD
                 }
 
