@@ -1,145 +1,142 @@
 package com.billiard.assist.overlay
 
-import android.content.Intent
+import android.content.Context
 import android.graphics.Color
 import android.graphics.PixelFormat
-import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.view.Gravity
 import android.view.WindowManager
 import android.widget.Button
 import androidx.lifecycle.LifecycleService
+import androidx.lifecycle.lifecycleScope
+import com.billiard.assist.data.AnalysisState
 import com.billiard.assist.data.SettingsStore
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
 
 class OverlayService : LifecycleService() {
 
     private lateinit var windowManager: WindowManager
     private lateinit var settings: SettingsStore
-
-    private var overlayView: OverlayView? = null
-    private var overlayParams: WindowManager.LayoutParams? = null
-    private var toggleButton: Button? = null
+    private lateinit var overlayView: OverlayView
+    private lateinit var manualButton: Button
+    private lateinit var autoButton: Button
+    private lateinit var overlayParams: WindowManager.LayoutParams
 
     override fun onCreate() {
         super.onCreate()
-        windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         settings = SettingsStore(this)
-        setupOverlayView()
-        setupToggleButton()
-    }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        super.onStartCommand(intent, flags, startId)
-        return START_STICKY
-    }
-
-    private fun windowType(): Int {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         } else {
             @Suppress("DEPRECATION")
             WindowManager.LayoutParams.TYPE_PHONE
         }
-    }
 
-    private fun setupOverlayView() {
-        if (overlayView != null) return
-
-        val view = OverlayView(this, settings) { isEditing, label ->
-            applyTouchMode(isEditing, label)
+        overlayView = OverlayView(this, settings) { editMode, stepLabel ->
+            updateTouchable(editMode)
+            manualButton.text = stepLabel
+            styleButton(
+                manualButton,
+                bgHex = if (editMode) "#FFC107" else "#39FF14",
+                textColor = Color.BLACK
+            )
         }
-        val flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
 
-        val params = WindowManager.LayoutParams(
+        overlayParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
-            windowType(),
-            flags,
+            overlayType,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.START
-            alpha = 0.8f
+        )
+        windowManager.addView(overlayView, overlayParams)
+
+        manualButton = Button(this).apply {
+            text = "РУЧНОЙ"
+            textSize = 12f
+            isAllCaps = true
+            setPadding(24, 14, 24, 14)
+            setOnClickListener { overlayView.onControlButtonClicked() }
         }
+        styleButton(manualButton, "#39FF14", Color.BLACK)
 
-        windowManager.addView(view, params)
-        overlayView = view
-        overlayParams = params
-    }
-
-    private fun setupToggleButton() {
-        if (toggleButton != null) return
-
-        val button = Button(this).apply {
-            text = "ЗАДАТЬ УДАР"
-            textSize = 14f
-            typeface = Typeface.DEFAULT_BOLD
-            setBackgroundColor(Color.parseColor("#39FF14"))
-            setTextColor(Color.BLACK)
-            setPadding(24, 16, 24, 16)
-            setOnClickListener {
-                val view = overlayView ?: return@setOnClickListener
-                view.setEditMode(!view.isEditMode())
-            }
+        autoButton = Button(this).apply {
+            text = "АВТО"
+            textSize = 12f
+            isAllCaps = true
+            setPadding(24, 14, 24, 14)
+            setOnClickListener { overlayView.enableAutoMode() }
         }
+        styleButton(autoButton, "#00E5FF", Color.BLACK)
 
-        val params = WindowManager.LayoutParams(
+        val manualParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
-            windowType(),
+            overlayType,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.END
             x = 24
-            y = 120
-            alpha = 0.8f
+            y = 110
         }
 
-        windowManager.addView(button, params)
-        toggleButton = button
+        val autoParams = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            overlayType,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.END
+            x = 24
+            y = 210
+        }
+
+        windowManager.addView(manualButton, manualParams)
+        windowManager.addView(autoButton, autoParams)
+
+        lifecycleScope.launch {
+            AnalysisState.state.collectLatest { analysis ->
+                overlayView.updateFromAnalysis(analysis)
+            }
+        }
     }
 
-    private fun applyTouchMode(enableEdit: Boolean, label: String) {
-        val view = overlayView ?: return
-        val params = overlayParams ?: return
-        val button = toggleButton ?: return
-
-        button.text = label
-        if (enableEdit) {
-            params.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
-            button.setBackgroundColor(Color.parseColor("#FFFF00"))
+    private fun updateTouchable(touchable: Boolean) {
+        if (touchable) {
+            overlayParams.flags = overlayParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
         } else {
-            params.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
-            button.setBackgroundColor(Color.parseColor("#39FF14"))
+            overlayParams.flags = overlayParams.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         }
+        windowManager.updateViewLayout(overlayView, overlayParams)
+    }
 
-        windowManager.updateViewLayout(view, params)
+    private fun styleButton(button: Button, bgHex: String, textColor: Int) {
+        button.setTextColor(textColor)
+        button.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 24f
+            setColor(Color.parseColor(bgHex))
+        }
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        toggleButton?.let {
-            try {
-                windowManager.removeView(it)
-            } catch (_: IllegalArgumentException) {
-            }
+        if (::overlayView.isInitialized && overlayView.isAttachedToWindow) {
+            windowManager.removeView(overlayView)
         }
-        overlayView?.let {
-            try {
-                windowManager.removeView(it)
-            } catch (_: IllegalArgumentException) {
-            }
+        if (::manualButton.isInitialized && manualButton.isAttachedToWindow) {
+            windowManager.removeView(manualButton)
         }
-        toggleButton = null
-        overlayView = null
-        overlayParams = null
+        if (::autoButton.isInitialized && autoButton.isAttachedToWindow) {
+            windowManager.removeView(autoButton)
+        }
     }
 }
