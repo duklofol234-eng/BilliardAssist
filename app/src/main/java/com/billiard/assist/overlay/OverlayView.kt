@@ -13,6 +13,7 @@ import com.billiard.assist.data.SettingsStore
 import com.billiard.assist.engine.Ball
 import com.billiard.assist.engine.ShotSolution
 import com.billiard.assist.engine.TableBounds
+import com.billiard.assist.engine.Vec2
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -119,6 +120,11 @@ class OverlayView(
         notifyMode()
     }
 
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        notifyMode()
+    }
+
     fun updateFromAnalysis(analysis: FrameAnalysis) {
         if (!autoMode) return
 
@@ -159,8 +165,11 @@ class OverlayView(
         autoMode = !autoMode
         ScreenCaptureService.setAutoEnabled(autoMode)
         if (!autoMode) {
+            tableBounds = null
             autoCueBall = null
             autoTargetBalls = emptyList()
+            lastCueSeenAt = 0L
+            lastTargetsSeenAt = 0L
             bestShot = null
             recommendedPowerPercent = 0
             statusText = "Пауза — нажми СТАРТ АВТО"
@@ -172,22 +181,12 @@ class OverlayView(
         invalidate()
     }
 
-    fun enableAutoMode() {
-        if (!autoMode) {
-            onControlButtonClicked()
-        } else {
-            ScreenCaptureService.setAutoEnabled(true)
-            statusText = "Пересканирую сукно..."
-            invalidate()
-        }
-    }
-
     private fun notifyMode() {
         val label = if (autoMode) "СТОП АВТО" else "СТАРТ АВТО"
         onModeChanged?.invoke(false, label)
     }
 
-    private fun computePowerPercent(shot: ShotSolution?, b: TableBounds, cueOrigin: com.billiard.assist.engine.Vec2?): Int {
+    private fun computePowerPercent(shot: ShotSolution?, b: TableBounds, cueOrigin: Vec2?): Int {
         if (shot == null || cueOrigin == null) return 0
         val tableDiag = max(1f, hypot(b.width, b.height))
 
