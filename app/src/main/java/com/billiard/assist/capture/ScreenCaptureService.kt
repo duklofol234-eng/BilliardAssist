@@ -25,7 +25,6 @@ import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import com.billiard.assist.data.AnalysisState
 import com.billiard.assist.data.FrameAnalysis
-import com.billiard.assist.data.SettingsStore
 import com.billiard.assist.engine.Ball
 import com.billiard.assist.engine.TableBounds
 import com.billiard.assist.engine.TrajectoryEngine
@@ -49,6 +48,19 @@ class ScreenCaptureService : Service() {
 
         private const val CUE_WHITE_MIN = 0.28f
 
+        @Volatile
+        var autoDetectionEnabled: Boolean = false
+
+        @Volatile
+        var forceRedetectBounds: Boolean = true
+
+        fun setAutoEnabled(enabled: Boolean) {
+            autoDetectionEnabled = enabled
+            if (enabled) {
+                forceRedetectBounds = true
+            }
+        }
+
         private val RAY_DX = floatArrayOf(1f, 0.7071f, 0f, -0.7071f, -1f, -0.7071f, 0f, 0.7071f)
         private val RAY_DY = floatArrayOf(0f, 0.7071f, 1f, 0.7071f, 0f, -0.7071f, -1f, -0.7071f)
     }
@@ -65,7 +77,6 @@ class ScreenCaptureService : Service() {
         }
     }
 
-    private lateinit var settings: SettingsStore
     private val trajectoryEngine = TrajectoryEngine()
 
     private var screenWidth = 1080
@@ -111,7 +122,8 @@ class ScreenCaptureService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        settings = SettingsStore(this)
+        autoDetectionEnabled = false
+        forceRedetectBounds = true
         updateScreenMetrics()
         createNotificationChannel()
         startForeground(NOTIFICATION_ID, buildNotification())
@@ -156,6 +168,12 @@ class ScreenCaptureService : Service() {
 
         imageReader = ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, 2)
         imageReader?.setOnImageAvailableListener({ reader ->
+            // Пока пользователь не нажал кнопку "СТАРТ АВТО" — ничего не анализируем
+            if (!autoDetectionEnabled) {
+                reader.acquireLatestImage()?.close()
+                return@setOnImageAvailableListener
+            }
+
             if (isProcessing) {
                 reader.acquireLatestImage()?.close()
                 return@setOnImageAvailableListener
@@ -212,7 +230,7 @@ class ScreenCaptureService : Service() {
         val id = resources.getIdentifier("status_bar_height", "dimen", "android")
         val statusBar = if (id > 0) resources.getDimensionPixelSize(id).toFloat() else 0f
         val shortSide = min(screenWidth, screenHeight).toFloat()
-        return max(statusBar, shortSide * 0.09f)
+        return max(statusBar, shortSide * 0.08f)
     }
 
     private fun defaultBounds(): TableBounds {
@@ -226,17 +244,13 @@ class ScreenCaptureService : Service() {
         )
     }
 
+    /** Только автоопределение сукна — сохранённые ручные границы полностью игнорируются. */
     private fun resolveTable(bitmap: Bitmap, w: Int, h: Int, scale: Float): TableBounds {
         val guard = tableTopGuard()
-        val saved = settings.loadTableBounds()
-        if (saved != null) {
+        if (forceRedetectBounds) {
+            forceRedetectBounds = false
             cachedAutoBounds = null
             framesSinceBoundsDetect = 1000
-            return if (saved.top < guard && saved.bottom - guard > 200f) {
-                saved.copy(top = guard)
-            } else {
-                saved
-            }
         }
 
         framesSinceBoundsDetect++
@@ -260,11 +274,11 @@ class ScreenCaptureService : Service() {
         val rows = h / st
         if (cols < 20 || rows < 20) return null
 
-        val sStep = 6
-        val x0 = (w * 0.25f).toInt()
-        val x1 = (w * 0.75f).toInt()
-        val y0 = (h * 0.30f).toInt()
-        val y1 = (h * 0.70f).toInt()
+        val sStep = 5
+        val x0 = (w * 0.22f).toInt()
+        val x1 = (w * 0.78f).toInt()
+        val y0 = (h * 0.26f).toInt()
+        val y1 = (h * 0.74f).toInt()
         val capacity = ((x1 - x0) / sStep + 2) * ((y1 - y0) / sStep + 2)
         val samples = IntArray(capacity)
         var n = 0
@@ -301,7 +315,7 @@ class ScreenCaptureService : Service() {
             }
             rowCov[r] = cnt.toFloat() / cols
         }
-        val rowRun = findRun(rowCov, firstRow, rows - 1, 0.30f, 2) ?: return null
+        val rowRun = findRun(rowCov, firstRow, rows - 1, 0.26f, 3) ?: return null
 
         val runRows = rowRun[1] - rowRun[0] + 1
         val colCov = FloatArray(cols)
@@ -312,7 +326,7 @@ class ScreenCaptureService : Service() {
             }
             colCov[c] = cnt.toFloat() / runRows
         }
-        val colRun = findRun(colCov, 0, cols - 1, 0.30f, 2) ?: return null
+        val colRun = findRun(colCov, 0, cols - 1, 0.26f, 3) ?: return null
 
         val l = colRun[0] * st * scale
         val t = max(rowRun[0] * st * scale, guardTop)
@@ -322,7 +336,7 @@ class ScreenCaptureService : Service() {
         val bw = rgt - l
         val bh = btm - t
         val shortSide = min(screenWidth, screenHeight).toFloat()
-        if (bw < shortSide * 0.4f || bh < shortSide * 0.3f) return null
+        if (bw < shortSide * 0.38f || bh < shortSide * 0.28f) return null
 
         val radius = (max(bw, bh) / 76f).coerceIn(12f, 60f)
         return TableBounds(
@@ -388,13 +402,13 @@ class ScreenCaptureService : Service() {
         var valid = 0
         for (i in 0 until n) {
             Color.colorToHSV(colors[i], hsv)
-            if (hsv[1] > 0.25f && hsv[2] > 0.20f) {
+            if (hsv[1] > 0.20f && hsv[2] > 0.18f) {
                 val bin = min(35, (hsv[0] / 10f).toInt())
                 hist[bin]++
                 valid++
             }
         }
-        if (valid < n * 0.15f) return null
+        if (valid < n * 0.12f) return null
 
         var bestBin = 0
         var bestSum = -1
@@ -413,7 +427,7 @@ class ScreenCaptureService : Service() {
         var cnt = 0
         for (i in 0 until n) {
             Color.colorToHSV(colors[i], hsv)
-            if (hsv[1] > 0.20f && hsv[2] > 0.15f && hueDiff(hsv[0], center) <= 25f) {
+            if (hsv[1] > 0.16f && hsv[2] > 0.14f && hueDiff(hsv[0], center) <= 28f) {
                 sumOff += ((hsv[0] - center + 540f) % 360f) - 180f
                 sumS += hsv[1]
                 sumV += hsv[2]
@@ -427,11 +441,11 @@ class ScreenCaptureService : Service() {
     }
 
     private fun isFeltLike(hsv: FloatArray, f: FeltModel): Boolean {
-        if (hsv[1] < max(0.14f, f.s * 0.30f)) return false
-        if (hueDiff(hsv[0], f.h) > 24f) return false
-        if (hsv[2] < f.v * 0.30f) return false
-        if (abs(hsv[2] - f.v) > 0.45f) return false
-        if (hsv[1] - f.s > 0.40f) return false
+        if (hsv[1] < max(0.12f, f.s * 0.28f)) return false
+        if (hueDiff(hsv[0], f.h) > 28f) return false
+        if (hsv[2] < f.v * 0.28f) return false
+        if (abs(hsv[2] - f.v) > 0.48f) return false
+        if (hsv[1] - f.s > 0.45f) return false
         return true
     }
 
@@ -829,7 +843,7 @@ class ScreenCaptureService : Service() {
     private fun buildNotification(): Notification {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Billiard Assist активен")
-            .setContentText("Автопоиск шаров и расчёт траекторий")
+            .setContentText("Автопоиск шаров по нажатию кнопки")
             .setSmallIcon(android.R.drawable.ic_menu_compass)
             .setOngoing(true)
             .build()
@@ -837,6 +851,7 @@ class ScreenCaptureService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        autoDetectionEnabled = false
         stopService(Intent(this, OverlayService::class.java))
         mediaProjection?.unregisterCallback(projectionCallback)
         virtualDisplay?.release()
