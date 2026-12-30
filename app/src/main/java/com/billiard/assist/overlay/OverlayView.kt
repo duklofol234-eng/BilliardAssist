@@ -28,8 +28,8 @@ class OverlayView(
 ) : View(context) {
 
     // Поправка отрисовки под вырез камеры Redmi 12 (не ломает магнит!)
-    // Если кольца всё ещё чуть правее — уменьшай (-60f, -70f), если левее — увеличивай (-30f, -20f)
-    private val shiftX = -50f
+    // Если кольца всё ещё чуть правее — уменьшай (-80f, -85f), если левее — увеличивай (-65f, -60f)
+    private val shiftX = -75f
     private val shiftY = 0f
 
     private val trajectoryEngine = TrajectoryEngine()
