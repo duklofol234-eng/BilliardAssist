@@ -47,10 +47,8 @@ class ScreenCaptureService : Service() {
         private const val NOTIFICATION_ID = 1001
         private const val TAG = "BilliardAssist"
 
-        // Минимальная доля "белых" пикселей в центре шара, чтобы считать его битком (было 0.35).
         private const val CUE_WHITE_MIN = 0.28f
 
-        // Направления 8 лучей (k и k+4 всегда противоположны).
         private val RAY_DX = floatArrayOf(1f, 0.7071f, 0f, -0.7071f, -1f, -0.7071f, 0f, 0.7071f)
         private val RAY_DY = floatArrayOf(0f, 0.7071f, 1f, 0.7071f, 0f, -0.7071f, -1f, -0.7071f)
     }
@@ -77,10 +75,8 @@ class ScreenCaptureService : Service() {
     private var lastFrameTimeMs = 0L
     private var isProcessing = false
 
-    // Состояние детектора
     private var roiPixels = IntArray(0)
     private var cachedAutoBounds: TableBounds? = null
-    private var framesSinceBoundsDetect = 1000
     private var lastCuePos: Vec2? = null
     private var cueMissFrames = 0
 
@@ -95,17 +91,27 @@ class ScreenCaptureService : Service() {
 
     private class FeltModel(val h: Float, val s: Float, val v: Float)
 
+    private fun updateScreenMetrics() {
+        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = wm.maximumWindowMetrics.bounds
+            screenWidth = bounds.width()
+            screenHeight = bounds.height()
+            screenDensity = resources.configuration.densityDpi
+        } else {
+            val metrics = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            wm.defaultDisplay.getRealMetrics(metrics)
+            screenWidth = metrics.widthPixels
+            screenHeight = metrics.heightPixels
+            screenDensity = metrics.densityDpi
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         settings = SettingsStore(this)
-        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        val metrics = DisplayMetrics()
-        @Suppress("DEPRECATION")
-        wm.defaultDisplay.getRealMetrics(metrics)
-        screenWidth = metrics.widthPixels
-        screenHeight = metrics.heightPixels
-        screenDensity = metrics.densityDpi
-
+        updateScreenMetrics()
         createNotificationChannel()
         startForeground(NOTIFICATION_ID, buildNotification())
     }
@@ -132,6 +138,8 @@ class ScreenCaptureService : Service() {
     }
 
     private fun startProjection(resultCode: Int, resultData: Intent) {
+        updateScreenMetrics()
+
         val projectionManager =
             getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         mediaProjection = projectionManager.getMediaProjection(resultCode, resultData)
@@ -139,7 +147,6 @@ class ScreenCaptureService : Service() {
         captureThread = HandlerThread("ScreenCaptureThread").apply { start() }
         captureHandler = Handler(captureThread!!.looper)
 
-        // Android 14+: callback ОБЯЗАТЕЛЬНО регистрируется до createVirtualDisplay().
         mediaProjection?.registerCallback(projectionCallback, captureHandler)
 
         val scale = 2
@@ -155,7 +162,7 @@ class ScreenCaptureService : Service() {
 
             val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
             val now = System.currentTimeMillis()
-            if (now - lastFrameTimeMs < 85L) {
+            if (now - lastFrameTimeMs < 33L) {
                 image.close()
                 return@setOnImageAvailableListener
             }
@@ -200,11 +207,6 @@ class ScreenCaptureService : Service() {
         )
     }
 
-    // ------------------------------------------------------------------------------------
-    //  Рамка стола
-    // ------------------------------------------------------------------------------------
-
-    /** Верхняя граница, выше которой стол быть не может (статус-бар + верхнее меню игры). */
     private fun tableTopGuard(): Float {
         val id = resources.getIdentifier("status_bar_height", "dimen", "android")
         val statusBar = if (id > 0) resources.getDimensionPixelSize(id).toFloat() else 0f
@@ -223,29 +225,19 @@ class ScreenCaptureService : Service() {
         )
     }
 
-    private fun resolveTable(bitmap: Bitmap, w: Int, h: Int, scale: Float): TableBounds {
+    private fun resolveTable(): TableBounds {
         val guard = tableTopGuard()
         val saved = settings.loadTableBounds()
         if (saved != null) {
-            cachedAutoBounds = null
-            framesSinceBoundsDetect = 1000
             return if (saved.top < guard && saved.bottom - guard > 200f) {
                 saved.copy(top = guard)
             } else {
                 saved
             }
         }
-
-        framesSinceBoundsDetect++
-        if (cachedAutoBounds == null || framesSinceBoundsDetect >= 30) {
-            framesSinceBoundsDetect = 0
-            val detected = detectTableBounds(bitmap, w, h, scale, guard)
-            if (detected != null) cachedAutoBounds = detected
-        }
         return cachedAutoBounds ?: defaultBounds()
     }
 
-    /** Ищет сукно по доминирующему цвету, пропуская верхнее меню. */
     private fun detectTableBounds(
         bitmap: Bitmap,
         w: Int,
@@ -374,16 +366,11 @@ class ScreenCaptureService : Service() {
         return intArrayOf(s, e)
     }
 
-    // ------------------------------------------------------------------------------------
-    //  Цвет сукна
-    // ------------------------------------------------------------------------------------
-
     private fun hueDiff(a: Float, b: Float): Float {
         val d = abs(a - b)
         return min(d, 360f - d)
     }
 
-    /** Доминирующий оттенок (гистограмма по 10°) + средние S и V сукна. */
     private fun buildFeltModel(colors: IntArray, n: Int): FeltModel? {
         if (n <= 0) return null
         val hist = IntArray(36)
@@ -429,10 +416,6 @@ class ScreenCaptureService : Service() {
         return FeltModel(meanH, sumS / cnt, sumV / cnt)
     }
 
-    /**
-     * Пиксель похож на сукно (включая полупрозрачный логотип POOL того же оттенка).
-     * Логотип имеет тот же оттенок и умеренно меняет S/V, поэтому допуски по V и S широкие.
-     */
     private fun isFeltLike(hsv: FloatArray, f: FeltModel): Boolean {
         if (hsv[1] < max(0.14f, f.s * 0.30f)) return false
         if (hueDiff(hsv[0], f.h) > 24f) return false
@@ -441,10 +424,6 @@ class ScreenCaptureService : Service() {
         if (hsv[1] - f.s > 0.40f) return false
         return true
     }
-
-    // ------------------------------------------------------------------------------------
-    //  Детектор шаров
-    // ------------------------------------------------------------------------------------
 
     private fun publish(
         table: TableBounds,
@@ -471,7 +450,7 @@ class ScreenCaptureService : Service() {
     }
 
     private fun analyzeFrame(bitmap: Bitmap, w: Int, h: Int, scale: Float, fps: Int) {
-        val table = resolveTable(bitmap, w, h, scale)
+        val table = resolveTable()
 
         val left = (table.left / scale).toInt().coerceIn(0, w - 2)
         val top = (table.top / scale).toInt().coerceIn(0, h - 2)
@@ -484,7 +463,6 @@ class ScreenCaptureService : Service() {
         if (roiPixels.size < roiW * roiH) roiPixels = IntArray(roiW * roiH)
         bitmap.getPixels(roiPixels, 0, roiW, left, top, roiW, roiH)
 
-        // 1. Модель сукна
         val sampleStep = 5
         val sw = roiW / sampleStep
         val sh = roiH / sampleStep
@@ -502,7 +480,6 @@ class ScreenCaptureService : Service() {
             return
         }
 
-        // 2. Маски на сетке: A = всё, что не сукно/логотип; B = явно белое (биток)
         val step = 2
         val gw = roiW / step
         val gh = roiH / step
@@ -527,7 +504,6 @@ class ScreenCaptureService : Service() {
         }
         val useMaskA = countA < gw * gh * 0.45f
 
-        // 3. Поиск кругов
         val rc = table.ballRadius / scale / step
         val rMax = rc * 1.6f + 0.5f
         val rMinA = max(2f, rc * 0.5f)
@@ -536,7 +512,6 @@ class ScreenCaptureService : Service() {
         val circlesB = findCircles(maskB, gw, gh, rMinB, rMax)
         val circlesA = if (useMaskA) findCircles(maskA, gw, gh, rMinA, rMax) else emptyList()
 
-        // Блик на цветном шаре даёт маленький белый круг внутри большого круга A — отбрасываем его.
         val keptB = circlesB.filter { b ->
             circlesA.none { a -> overlaps(a, b) && b.r < 0.7f * a.r }
         }
@@ -548,7 +523,6 @@ class ScreenCaptureService : Service() {
         for (c in keptB) blobs.add(measureBlob(c, step, roiW, roiH, left, top, scale))
         for (c in keptA) blobs.add(measureBlob(c, step, roiW, roiH, left, top, scale))
 
-        // 4. Выбор битка
         val ranked = blobs
             .filter { it.whiteRatio >= CUE_WHITE_MIN }
             .sortedByDescending { cueScore(it) }
@@ -578,7 +552,6 @@ class ScreenCaptureService : Service() {
             lastCuePos = finalCue.pos
             cueMissFrames = 0
         } else if (last != null && cueMissFrames < 6) {
-            // Короткое удержание, чтобы биток не мигал на 1-2 плохих кадрах
             cueMissFrames++
             cuePosition = last
         } else {
@@ -613,7 +586,6 @@ class ScreenCaptureService : Service() {
         return hypot(a.cx - b.cx, a.cy - b.cy) < 0.9f * max(a.r, b.r)
     }
 
-    /** Измеряет долю белого и среднюю насыщенность в центральной части круга. */
     private fun measureBlob(
         c: Circle,
         step: Int,
@@ -658,11 +630,6 @@ class ScreenCaptureService : Service() {
         )
     }
 
-    /**
-     * Ищет круглые объекты на бинарной маске: карта расстояний (chamfer 3-4) даёт центры,
-     * затем лучевая проверка отбрасывает полосы/логотип и уточняет центр и радиус.
-     * Шар, касающийся логотипа/линии/другого шара, всё равно проходит (достаточно 5 из 8 лучей).
-     */
     private fun findCircles(
         mask: BooleanArray,
         gw: Int,
@@ -836,8 +803,6 @@ class ScreenCaptureService : Service() {
         if (cx < edge || cy < edge || cx > gw - 1 - edge || cy > gh - 1 - edge) return null
         return Circle(cx, cy, rEst)
     }
-
-    // ------------------------------------------------------------------------------------
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
