@@ -77,6 +77,7 @@ class ScreenCaptureService : Service() {
 
     private var roiPixels = IntArray(0)
     private var cachedAutoBounds: TableBounds? = null
+    private var framesSinceBoundsDetect = 1000
     private var lastCuePos: Vec2? = null
     private var cueMissFrames = 0
 
@@ -162,7 +163,7 @@ class ScreenCaptureService : Service() {
 
             val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
             val now = System.currentTimeMillis()
-            if (now - lastFrameTimeMs < 33L) {
+            if (now - lastFrameTimeMs < 50L) {
                 image.close()
                 return@setOnImageAvailableListener
             }
@@ -225,15 +226,24 @@ class ScreenCaptureService : Service() {
         )
     }
 
-    private fun resolveTable(): TableBounds {
+    private fun resolveTable(bitmap: Bitmap, w: Int, h: Int, scale: Float): TableBounds {
         val guard = tableTopGuard()
         val saved = settings.loadTableBounds()
         if (saved != null) {
+            cachedAutoBounds = null
+            framesSinceBoundsDetect = 1000
             return if (saved.top < guard && saved.bottom - guard > 200f) {
                 saved.copy(top = guard)
             } else {
                 saved
             }
+        }
+
+        framesSinceBoundsDetect++
+        if (cachedAutoBounds == null || framesSinceBoundsDetect >= 45) {
+            framesSinceBoundsDetect = 0
+            val detected = detectTableBounds(bitmap, w, h, scale, guard)
+            if (detected != null) cachedAutoBounds = detected
         }
         return cachedAutoBounds ?: defaultBounds()
     }
@@ -450,7 +460,7 @@ class ScreenCaptureService : Service() {
     }
 
     private fun analyzeFrame(bitmap: Bitmap, w: Int, h: Int, scale: Float, fps: Int) {
-        val table = resolveTable()
+        val table = resolveTable(bitmap, w, h, scale)
 
         val left = (table.left / scale).toInt().coerceIn(0, w - 2)
         val top = (table.top / scale).toInt().coerceIn(0, h - 2)
