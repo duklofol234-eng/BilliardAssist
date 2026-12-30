@@ -54,11 +54,13 @@ class ScreenCaptureService : Service() {
         @Volatile
         var forceRedetectBounds: Boolean = true
 
+        @Volatile
+        var forceResetState: Boolean = true
+
         fun setAutoEnabled(enabled: Boolean) {
             autoDetectionEnabled = enabled
-            if (enabled) {
-                forceRedetectBounds = true
-            }
+            forceRedetectBounds = true
+            forceResetState = true
         }
 
         private val RAY_DX = floatArrayOf(1f, 0.7071f, 0f, -0.7071f, -1f, -0.7071f, 0f, 0.7071f)
@@ -120,10 +122,19 @@ class ScreenCaptureService : Service() {
         }
     }
 
+    private fun resetDetectorState() {
+        cachedAutoBounds = null
+        framesSinceBoundsDetect = 1000
+        lastCuePos = null
+        cueMissFrames = 0
+        lastFrameTimeMs = 0L
+    }
+
     override fun onCreate() {
         super.onCreate()
         autoDetectionEnabled = false
         forceRedetectBounds = true
+        forceResetState = true
         updateScreenMetrics()
         createNotificationChannel()
         startForeground(NOTIFICATION_ID, buildNotification())
@@ -168,7 +179,11 @@ class ScreenCaptureService : Service() {
 
         imageReader = ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, 2)
         imageReader?.setOnImageAvailableListener({ reader ->
-            // Пока пользователь не нажал кнопку "СТАРТ АВТО" — ничего не анализируем
+            if (forceResetState) {
+                forceResetState = false
+                resetDetectorState()
+            }
+
             if (!autoDetectionEnabled) {
                 reader.acquireLatestImage()?.close()
                 return@setOnImageAvailableListener
@@ -181,11 +196,15 @@ class ScreenCaptureService : Service() {
 
             val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
             val now = System.currentTimeMillis()
-            if (now - lastFrameTimeMs < 50L) {
+            if (lastFrameTimeMs > 0L && now - lastFrameTimeMs < 50L) {
                 image.close()
                 return@setOnImageAvailableListener
             }
-            val dt = (now - lastFrameTimeMs).coerceAtLeast(1L)
+            val fps = if (lastFrameTimeMs <= 0L) {
+                20
+            } else {
+                (1000f / (now - lastFrameTimeMs).coerceAtLeast(1L)).toInt().coerceIn(1, 60)
+            }
             lastFrameTimeMs = now
 
             isProcessing = true
@@ -203,7 +222,6 @@ class ScreenCaptureService : Service() {
                 )
                 bitmap.copyPixelsFromBuffer(buffer)
 
-                val fps = (1000f / dt).toInt().coerceIn(1, 60)
                 analyzeFrame(bitmap, capW, capH, scale.toFloat(), fps)
                 bitmap.recycle()
             } catch (e: Exception) {
@@ -244,7 +262,6 @@ class ScreenCaptureService : Service() {
         )
     }
 
-    /** Только автоопределение сукна — сохранённые ручные границы полностью игнорируются. */
     private fun resolveTable(bitmap: Bitmap, w: Int, h: Int, scale: Float): TableBounds {
         val guard = tableTopGuard()
         if (forceRedetectBounds) {
@@ -852,6 +869,7 @@ class ScreenCaptureService : Service() {
     override fun onDestroy() {
         super.onDestroy()
         autoDetectionEnabled = false
+        forceResetState = true
         stopService(Intent(this, OverlayService::class.java))
         mediaProjection?.unregisterCallback(projectionCallback)
         virtualDisplay?.release()
